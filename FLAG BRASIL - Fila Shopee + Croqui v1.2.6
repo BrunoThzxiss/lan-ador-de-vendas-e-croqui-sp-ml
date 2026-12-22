@@ -1,0 +1,1661 @@
+// ==UserScript==
+// @name         FLAG BRASIL - Fila Shopee + Croqui
+// @namespace    flag-brasil-pastas
+// @version      1.2.6
+// @description  Fila leve + croqui PDF de teste: revisar, salvar, imprimir ou ambos
+// @match        https://trello.com/*
+// @match        https://seller.shopee.com.br/new-webchat/*
+// @grant        GM_getValue
+// @grant        GM_setValue
+// @grant        GM_addValueChangeListener
+// @grant        GM_xmlhttpRequest
+// @connect      api.trello.com
+// @connect      seller.shopee.com.br
+// @connect      127.0.0.1
+// @run-at       document-idle
+// ==/UserScript==
+(function () {
+  "use strict";
+  const PREFIX = "flag_brasil_pastas_instalacao_";
+  const CONFIG = PREFIX + "config",
+    TOKEN = PREFIX + "token",
+    SESSION = PREFIX + "session",
+    REQUEST = PREFIX + "request",
+    AUTO = PREFIX + "auto";
+  const CHAT = "https://seller.shopee.com.br/new-webchat/";
+  const LAST_DESIGNER = PREFIX + "last_designer";
+  const norm = (x) =>
+    String(x || "")
+      .normalize("NFD")
+      .replace(/[\u0300-\u036f]/g, "")
+      .toLowerCase()
+      .replace(/\s+/g, " ")
+      .trim();
+  const el = (tag, css) => {
+    const x = document.createElement(tag);
+    if (css) x.style.cssText = css;
+    return x;
+  };
+  const btn = (text, css, fn) => {
+    const x = el("button", css);
+    x.type = "button";
+    x.textContent = text;
+    x.onclick = fn;
+    return x;
+  };
+  const pause = (ms) => new Promise((r) => setTimeout(r, ms));
+  const cardTitlePattern = /^(0[1-9]|1[0-2])\d{4}[a-z]{1,4}$/i;
+  const cssButton =
+    "border:0;border-radius:6px;padding:7px 10px;color:#fff;background:#0c66e4;cursor:pointer;font:600 12px Arial,sans-serif";
+  function artFromTitle(title) {
+    const parts = String(title || "").split(/\s+-\s+/);
+    const code = (parts.shift() || "").trim();
+    return {
+      code: cardTitlePattern.test(code) ? code.toUpperCase() : "",
+      username: parts.join(" - ").trim(),
+    };
+  }
+  function getCreds() {
+    const stored = GM_getValue(CONFIG, {}) || {};
+    return {
+      key: stored.key || localStorage.getItem("trello_key") || "",
+      token: stored.token || localStorage.getItem("trello_token") || "",
+      board: stored.board || location.pathname.match(/\/b\/([^/]+)/)?.[1] || "",
+    };
+  }
+  function setup() {
+    const c = getCreds(),
+      key = prompt("Chave API do Trello:", c.key);
+    if (key === null) return;
+    const token = prompt("Token API do Trello:", c.token);
+    if (token === null) return;
+    if (!key.trim() || !token.trim()) return alert("Preencha chave e token.");
+    GM_setValue(CONFIG, { key: key.trim(), token: token.trim(), board: c.board });
+    alert("Credenciais salvas no Tampermonkey.");
+  }
+  function api(path, c) {
+    const url = new URL("https://api.trello.com/1" + path);
+    url.searchParams.set("key", c.key);
+    url.searchParams.set("token", c.token);
+    return new Promise((resolve, reject) =>
+      GM_xmlhttpRequest({
+        method: "GET",
+        url: url.href,
+        timeout: 22000,
+        onload: (r) => {
+          if (r.status < 200 || r.status >= 300)
+            return reject(new Error("Trello HTTP " + r.status));
+          try {
+            resolve(JSON.parse(r.responseText));
+          } catch {
+            reject(new Error("Retorno invalido do Trello"));
+          }
+        },
+        onerror: () => reject(new Error("Sem conexao com Trello")),
+        ontimeout: () => reject(new Error("Trello nao respondeu")),
+      }),
+    );
+  }
+  function trelloWrite(method, path, params = {}) {
+    const c = getCreds(),
+      u = new URL("https://api.trello.com/1" + path);
+    u.searchParams.set("key", c.key);
+    u.searchParams.set("token", c.token);
+    Object.entries(params).forEach(([k, v]) => u.searchParams.set(k, String(v)));
+    return new Promise((resolve, reject) =>
+      GM_xmlhttpRequest({
+        method,
+        url: u.href,
+        timeout: 22000,
+        onload: (r) => {
+          if (r.status < 200 || r.status >= 300)
+            return reject(new Error("Trello HTTP " + r.status));
+          try {
+            resolve(r.responseText ? JSON.parse(r.responseText) : {});
+          } catch {
+            resolve({});
+          }
+        },
+        onerror: () => reject(new Error("Falha na conexão com Trello")),
+        ontimeout: () => reject(new Error("Tempo excedido")),
+      }),
+    );
+  }
+  // ============================================================
+  // CONTROLE DE CROQUIS: LISTAS PERMITIDAS
+  // A ordem das listas vem do campo "pos" na API Trello.
+  // ============================================================
+  const FIRST_CONFIRM_LIST = "cancelados pela plataforma";
+  const LIST_CACHE_TTL = 60_000;
+  const boardListCache = new Map();
+
+  function eligibleListIds(allLists) {
+    const sorted = [...allLists].sort((left, right) => Number(left.pos) - Number(right.pos));
+    const first = sorted.find((list) => norm(list.name).includes(FIRST_CONFIRM_LIST));
+
+    if (!first) {
+      return new Set();
+    }
+
+    return new Set(
+      sorted.filter((list) => Number(list.pos) >= Number(first.pos)).map((list) => list.id),
+    );
+  }
+
+  async function getOrderedLists(boardId, credentials = getCreds()) {
+    const cached = boardListCache.get(boardId);
+    if (cached && Date.now() - cached.time < LIST_CACHE_TTL) {
+      return cached.lists;
+    }
+
+    const lists = await api(
+      "/boards/" + encodeURIComponent(boardId) + "/lists?fields=name,pos&filter=open",
+      credentials,
+    );
+
+    boardListCache.set(boardId, { lists, time: Date.now() });
+    return lists;
+  }
+
+  async function canConfirmCroqui(card, credentials = getCreds()) {
+    const lists = await getOrderedLists(card.idBoard, credentials);
+    return eligibleListIds(lists).has(card.idList);
+  }
+
+  // v1.2.5: a validação de identidade não depende de já existir código de arte.
+  // A abertura de pasta e a geração de croqui continuam exigindo o código.
+  function identityTitle(title) {
+    const original = String(title || "").trim();
+    const match = original.match(/^(\S+)\s+-\s+(.*)$/);
+    if (match && cardTitlePattern.test(match[1])) return match[2].trim();
+    if (cardTitlePattern.test(original)) return "";
+    return original;
+  }
+
+  function identityCheck(title, desc) {
+    const titleBuyer = identityTitle(title);
+    const lines = String(desc || "").replace(/\*{1,3}/g, "").split(/\r?\n/);
+    const values = (re) => lines
+      .map(line => line.match(re)?.[1]?.replace(/\\\s*$/, "").trim())
+      .filter(Boolean);
+    const comprador = values(/^\s*(?:Comprador|Cliente|Buyer)\s*:\s*(.*?)\s*$/i);
+    const nomes = values(/^\s*Nome\s*:\s*(.*?)\s*$/i);
+    // O lançador ML v3.7.1 grava Nome = nome de exibição (título).
+    // Quem recebe é o destinatário real e pode ser outra pessoa.
+    const ml = lines.some(line =>
+      /^\s*(?:Chat\s*ML|Identificador\s+do\s+envio)\s*:/i.test(line) ||
+      /^\s*Pedido\s*:\s*#?\s*\d{10,}\s*\\?\s*$/i.test(line)
+    );
+    // Cards ML anteriores à v3.5 usavam o username no título.
+    // Só recorremos a Comprador quando não existe campo Nome no ML.
+    const hasNome = lines.some(line => /^\s*Nome\s*:/i.test(line));
+    const useNome = ml && hasNome;
+    const candidates = useNome ? nomes : comprador;
+    const unique = new Map(candidates.map(value => [norm(value), value]));
+    const descBuyer = unique.size === 1 ? [...unique.values()][0] : "";
+    return {
+      titleBuyer,
+      descBuyer,
+      label: useNome ? "Nome" : "Comprador",
+      ok: !!titleBuyer && !!descBuyer && norm(titleBuyer) === norm(descBuyer),
+    };
+  }
+  function mismatchBanner(check) {
+    const warning = el(
+      "div",
+      "background:#8b1212;color:white;border:2px solid #ff5555;border-radius:8px;padding:10px;font:bold 12px Arial;line-height:1.5;margin:8px 0;white-space:normal",
+    );
+    warning.textContent =
+      "⚠️ COMPRADOR DIVERGENTE! NOME DO CARD: " +
+      (check.titleBuyer || "NÃO ENCONTRADO") +
+      " | " + check.label.toUpperCase() + " DA DESCRIÇÃO: " +
+      (check.descBuyer || "NÃO ENCONTRADO") +
+      ". REVISE O PEDIDO!";
+    return warning;
+  }
+  // Operacoes em andamento: impede duplo clique em cards iguais na mesma sessao.
+  const cardsConfirmando = new Set();
+  const CONFERINDO_NOME = "conferindo";
+
+  function encontrarListaConferindo(lists) {
+    const matches = lists.filter(
+      (list) =>
+        norm(list.name) === CONFERINDO_NOME || norm(list.name).startsWith(CONFERINDO_NOME + " "),
+    );
+    if (matches.length !== 1) {
+      throw Error(
+        "Não foi possível localizar uma única lista CONFERINDO no quadro. " +
+          "Listas encontradas: " +
+          matches.length,
+      );
+    }
+    return matches[0];
+  }
+
+  async function confirmCroqui(cardId, button, onDone) {
+    if (button.disabled || cardsConfirmando.has(cardId)) return;
+
+    cardsConfirmando.add(cardId);
+    button.disabled = true;
+    const oldText = button.textContent;
+    button.textContent = "⏳ Conferindo...";
+
+    try {
+      const credentials = getCreds();
+      if (!credentials.key || !credentials.token) {
+        throw Error("Configure as credenciais do Trello.");
+      }
+
+      // Sempre consultar a situacao real no Trello antes de qualquer alteracao.
+      const card = await api(
+        "/cards/" + encodeURIComponent(cardId) + "?fields=name,desc,idBoard,idList,idLabels",
+        credentials,
+      );
+      const lists = await getOrderedLists(card.idBoard, credentials);
+
+      // Mesmo que a lista tenha mudado enquanto a pagina estava aberta,
+      // devemos verificar a elegibilidade com os dados atuais do Trello.
+      if (!eligibleListIds(lists).has(card.idList)) {
+        throw Error(
+          "Este card não está em uma lista permitida a partir de " + "CANCELADOS PELA PLATAFORMA.",
+        );
+      }
+
+      const destination = encontrarListaConferindo(lists);
+      const labels = await api(
+        "/boards/" + encodeURIComponent(card.idBoard) + "/labels?fields=name,color&limit=1000",
+        credentials,
+      );
+      const croquiLabel = labels.find((l) => norm(l.name) === "croqui feito");
+
+      const labeled = !!croquiLabel && (card.idLabels || []).includes(croquiLabel.id);
+      const moved = card.idList === destination.id;
+
+      // A etiqueta é a fonte persistente; nunca criar novamente nem mover
+      // quando o card já estiver inteiramente confirmado.
+      if (labeled && moved) {
+        button.textContent = "✓ CROQUI FEITO";
+        button.style.background = "#168547";
+        button.title = "Confirmado e enviado a CONFERINDO no Trello";
+        onDone?.(croquiLabel.id);
+        return;
+      }
+
+      const identity = identityCheck(card.name, card.desc);
+      if (!identity.ok) {
+        const approved = confirm(
+          "⚠️ COMPRADOR DIVERGENTE!\n\n" +
+            "Título: " +
+            identity.titleBuyer +
+            "\n" +
+            identity.label + " da descrição: " +
+            identity.descBuyer +
+            "\n\n" +
+            "Você conferiu manualmente e autoriza continuar?",
+        );
+        if (!approved) return;
+      }
+
+      const proceed = confirm(
+        labeled
+          ? "A etiqueta CROQUI FEITO já existe, mas o card ainda não está em " +
+              "CONFERINDO. Deseja concluir a movimentação?"
+          : "Confirma que o croqui FOI FEITO, CONFERIDO E IMPRESSO?\n\n" +
+              "O sistema aplicará CROQUI FEITO e moverá este card para CONFERINDO.",
+      );
+      if (!proceed) return;
+
+      const labelId =
+        croquiLabel?.id ||
+        (
+          await trelloWrite("POST", "/labels", {
+            name: "CROQUI FEITO",
+            color: "green",
+            idBoard: card.idBoard,
+          })
+        ).id;
+
+      if (!labelId) throw Error("Etiqueta CROQUI FEITO não disponível.");
+
+      if (!labeled) {
+        await trelloWrite("POST", "/cards/" + encodeURIComponent(cardId) + "/idLabels", {
+          value: labelId,
+        });
+      }
+
+      // Se a movimentação falhar, a próxima tentativa reaproveita a etiqueta
+      // já existente e tenta somente finalizar a operação restante.
+      if (!moved) {
+        await trelloWrite("PUT", "/cards/" + encodeURIComponent(cardId), {
+          idList: destination.id,
+        });
+      }
+
+      const verified = await api(
+        "/cards/" + encodeURIComponent(cardId) + "?fields=idList,idLabels",
+        credentials,
+      );
+      if (verified.idList !== destination.id || !(verified.idLabels || []).includes(labelId)) {
+        throw Error("Trello ainda não confirmou a etiqueta e a movimentação.");
+      }
+
+      button.textContent = "✓ CROQUI FEITO";
+      button.style.background = "#168547";
+      button.style.color = "#fff";
+      button.title = "Confirmado no Trello e enviado para CONFERINDO";
+      onDone?.(labelId);
+    } catch (error) {
+      button.textContent = oldText;
+      alert("Não foi possível concluir o croqui: " + error.message);
+    } finally {
+      button.disabled = false;
+      cardsConfirmando.delete(cardId);
+    }
+  }
+  function folder(title) {
+    const { code, username } = artFromTitle(title);
+    if (!code)
+      return alert(
+        "Codigo da arte nao encontrado no inicio do titulo.\nExemplo: 110123AB - usuario",
+      );
+    let token = GM_getValue(TOKEN, "");
+    if (!token) {
+      token = (prompt("Cole o TOKEN mostrado na janela do servidor Python:", "") || "").trim();
+      if (token) GM_setValue(TOKEN, token);
+    }
+    if (!token) return;
+    GM_xmlhttpRequest({
+      method: "POST",
+      url: "http://127.0.0.1:18766/open-folder",
+      timeout: 15000,
+      headers: { "Content-Type": "application/json", "X-Flag-Token": token },
+      data: JSON.stringify({ code, username }),
+      onload: (r) => {
+        let response = {};
+        try {
+          response = JSON.parse(r.responseText);
+        } catch {}
+        if (r.status === 200) {
+          if (response.opened > 1)
+            alert(
+              "Codigo encontrado em " +
+                response.opened +
+                " pastas. Todas foram abertas no Explorer.",
+            );
+          return;
+        }
+        if (r.status === 401) GM_setValue(TOKEN, "");
+        alert(
+          "A pasta nao abriu: " +
+            (response.error || "HTTP " + r.status) +
+            ".\nConfira o servidor Python e o codigo.",
+        );
+      },
+      onerror: () =>
+        alert("Servidor de pastas nao encontrado. Execute MENU_INSTALACAO.bat neste computador."),
+      ontimeout: () => alert("Servidor local sem resposta. Confira se esta em execucao."),
+    });
+  }
+
+  function codeFromTitle(title) {
+    return artFromTitle(title);
+  }
+  // Regras extraidas de "Trello — Gerador de Croqui" v7.5 (backup do usuario).
+  function unitsPerKit(title, sku) {
+    const text = " " + norm(title + " " + sku).toUpperCase() + " ";
+    const m =
+      text.match(/(\d+)\s*(?:UNIDADES?|UNID|UNI|UN|PECAS?)\b/) ||
+      text.match(/KIT\s*(?:COM|C\/)\s*(\d+)\b/);
+    return m ? Math.max(1, parseInt(m[1], 10)) : 1;
+  }
+  // A quantidade do CROQUI e a quantidade comprada, nao o numero
+  // de pecas contidas no kit. Priorizar campos explicitos no Trello.
+  function croquiQuantity(desc) {
+    const text = String(desc || "").replace(/\*{1,3}/g, "").replace(/\r\n?/g, "\n");
+    const lines = text.split("\n");
+    const sectionAt = lines.findIndex((line) => /^\s*ITENS\s*:/i.test(line));
+    const orderedLines = sectionAt >= 0 ? lines.slice(sectionAt + 1) : lines;
+    const explicit = lines.map((line) => line.match(
+      /^\s*(?:TOTAL(?:\s+DE\s+(?:UNIDADES|ITENS|PRODUTOS))?|QUANTIDADE|QTD\.?|QTDE\.?)\s*:\s*(\d+)\s*(?:unidades?|itens?|produtos?)?\s*$/i
+    )).find(Boolean);
+    if (explicit) return String(Number(explicit[1]));
+    const quantities = orderedLines.map((line) => {
+      if (!/^\s*[-*•]\s+/.test(line)) return null;
+      const value = line.match(/\|\s*(?:[xX×]\s*)?(\d+)\s*(?:unidades?|unid\.?)?\s*$/i) ||
+        line.match(/\|\s*(?:QTD\.?|QTDE\.?|QUANTIDADE)\s*:\s*(\d+)\s*$/i) ||
+        line.match(/\b(?:QTD\.?|QTDE\.?|QUANTIDADE)\s*:\s*(\d+)\b/i) ||
+        line.match(/\s[xX×]\s*(\d+)\s*(?:unidades?)?\s*$/i);
+      return value ? Number(value[1]) : null;
+    }).filter((v) => Number.isInteger(v) && v > 0);
+    return quantities.length ? String(quantities.reduce((a, b) => a + b, 0)) : "";
+  }
+
+  // v1.2.4: classificação por variação EXPLÍCITA antes de termos genéricos.
+  // "Kit completo tecido bandeira..." é COMPLETO, mas "somente tecido"
+  // e "kit completo ... - somente tecido" continuam TECIDO.
+  function tipoProdutoShopee(title, sku) {
+    const t = norm(title);
+    const s = norm(sku);
+    const limpar = x => x.replace(/[_/+-]/g, " ");
+    const produto = limpar(t);
+    const variacao = limpar(s);
+    const soTecido = /\b(?:somente|apenas|so)\s+(?:o\s+)?(?:tecido|bandeira)\b|\b(?:tecido|bandeira)\s+(?:avulso|avulsa|sem\s+(?:haste|base))\b/;
+    const soBase = /\b(?:somente|apenas|so)\s+(?:a\s+)?base\b|\bbase\s+avulsa\b/;
+    const skuAcessorio = /\bbase\b|\bpainel\b|\bcapa\b/;
+    if (soBase.test(produto) || soBase.test(variacao)) return "Base";
+    if (/\bbase\b/.test(variacao)) return "Base";
+    if (/\bpainel\b/.test(variacao)) return "Painel";
+    if (/\bcapa\b/.test(variacao)) return "Capa";
+    if (soTecido.test(produto) || soTecido.test(variacao)) return "Tecido";
+    if (/\b(?:kit\s+completo|completo|kit\s+com\s+(?:haste|base))\b/.test(produto) ||
+        /\b(?:kit\s+completo|completo)\b/.test(variacao)) return "Completo";
+    if (/\b(?:tecido|tec|bandeira)\b/.test(variacao)) return "Tecido";
+    if (/\bhaste\b/.test(produto) && /\b(?:tecido|bandeira)\b/.test(produto)) return "Haste + Tecido";
+    if (/\b(?:tecido|bandeira)\b/.test(produto)) return "Tecido";
+    return "Completo";
+  }
+
+  function officialDescription(desc) {
+    const text = String(desc || "").replace(/\*{2}/g, "");
+    const items = [];
+    for (const line of text.split(/\r?\n/)) {
+      const m = line.match(/^\s*[-*•]\s+(.+?)\s*\|\s*SKU:\s*([^|]+?)\s*\|\s*(?:[xX×]\s*)?(\d+)\s*(?:unidades?)?\s*$/i);
+      if (!m) continue;
+      const title = m[1].trim();
+      const sku = m[2].trim();
+      const count = parseInt(m[3], 10);
+      const type = tipoProdutoShopee(title, sku);
+      const size = (title.match(/(\d+[,.]?\d*)\s*m(?:etros?)?/i) || [])[1];
+      const height = size ? parseFloat(size.replace(",", ".")) : NaN;
+      const assembled2m = type === "Completo" &&
+        /(?:kit\s*completo|completo|base\s*\+\s*haste)/i.test(title + " " + sku) &&
+        Number.isFinite(height) && height >= 1.95 && height <= 2.1;
+      items.push({
+        type,
+        count,
+        banner: !["Base", "Painel", "Capa"].includes(type),
+        assembled2m,
+      });
+    }
+    const groups = {};
+    items.forEach((x) => {
+      groups[x.type] = (groups[x.type] || 0) + x.count;
+    });
+    const spec = Object.entries(groups)
+      .map(([type, n]) =>
+        Object.keys(groups).length > 1 ? (n > 1 ? n + "x " + type : "1 " + type) : type,
+      )
+      .join(" + ");
+    const banners = items.filter((x) => x.banner);
+    const model = banners.length && banners.every((x) => x.assembled2m)
+      ? "2m"
+      : "2.80";
+    return { spec, quantity: banners.reduce((n, x) => n + x.count, 0), model, items };
+  }
+
+  // Mesmo critério de destinatário usado no croqui v7.8:
+  // Shopee: Quem recebe (preferência) ou Nome (nome de entrega).
+  // Nunca usar Comprador/username como substituto.
+  function campoUnico(desc, rotulo) {
+    const nomes = new Set();
+    const re = new RegExp("^\\s*(?:\\*\\*)?" + rotulo + "\\s*(?:\\*\\*)?:\\s*(?:\\*\\*)?(.+)$", "i");
+    for (const linha of String(desc || "").split(/\r?\n/)) {
+      const v = linha.match(re)?.[1]?.replace(/\*+\s*$/, "").trim();
+      if (v && v.length <= 150 && /\p{L}/u.test(v)) nomes.add(v);
+    }
+    return nomes.size === 1 ? [...nomes][0] : "";
+  }
+
+  function nomeDestinatarioShopee(desc) {
+    return campoUnico(desc, "Quem\\s+recebe") || campoUnico(desc, "Nome");
+  }
+
+  // Consulta opcional para cards antigos sem Nome, sem alterar o Trello.
+  function shopeeGet(url) {
+    return new Promise((resolve, reject) => GM_xmlhttpRequest({
+      method: "GET", url, anonymous: false, timeout: 12000,
+      onload(r) {
+        if (r.status !== 200) return reject(new Error("Shopee HTTP " + r.status));
+        try { resolve(JSON.parse(r.responseText)); }
+        catch { reject(new Error("Resposta não JSON da Shopee")); }
+      },
+      onerror: () => reject(new Error("Sem acesso autenticado à Shopee")),
+      ontimeout: () => reject(new Error("Consulta Shopee expirou")),
+    }));
+  }
+
+  async function consultarDestinatarioShopee(idPublico) {
+    const pedido = String(idPublico || "").trim().toUpperCase();
+    if (!/^[A-Z0-9]{10,25}$/.test(pedido) || !/[A-Z]/.test(pedido))
+      throw new Error("ID Shopee inválido");
+    const busca = new URL("https://seller.shopee.com.br/api/v3/order/get_order_list_search_bar_hint");
+    for (const [k,v] of Object.entries({
+      keyword: pedido, category: "1", order_list_tab: "100", entity_type: "1"
+    })) busca.searchParams.set(k,v);
+    const resultado = await shopeeGet(busca.href);
+    const lista = resultado.data?.order_sn_result?.list || [];
+    if (resultado.code !== 0 || lista.length !== 1 || !lista[0]?.order_id)
+      throw new Error("Pedido Shopee não localizado de forma inequívoca");
+    const id = String(lista[0].order_id);
+    const url = "https://seller.shopee.com.br/api/v3/order/get_one_order?order_id=" + encodeURIComponent(id);
+    const detalhe = await shopeeGet(url);
+    const nomes = new Set(), pedidos = new Set(), vistos = new WeakSet();
+    function visitar(obj) {
+      if (!obj || typeof obj !== "object" || vistos.has(obj)) return;
+      vistos.add(obj);
+      for (const [k,v] of Object.entries(obj)) {
+        if (k === "buyer_address_name" && typeof v === "string") {
+          const n = v.trim();
+          if (n && n.length <= 150 && /\p{L}/u.test(n)) nomes.add(n);
+        }
+        if (/^(order_sn|order_serial_number)$/i.test(k) && typeof v === "string")
+          pedidos.add(v.toUpperCase());
+        if (v && typeof v === "object") visitar(v);
+      }
+    }
+    visitar(detalhe);
+    if (!pedidos.has(pedido) || nomes.size !== 1)
+      throw new Error("Destinatário ou ID do pedido não confirmado");
+    return [...nomes][0];
+  }
+
+  async function preencherDestinatarioAutomatico(fields, inputs, backdrop) {
+    const pedido = String(fields.order_id || "").trim().toUpperCase();
+    const hostname = location.hostname;
+    if (fields.destinatario || !/^[A-Z0-9]{10,25}$/.test(pedido) ||
+        !/[A-Z]/.test(pedido) ||
+        !["trello.com", "seller.shopee.com.br"].includes(hostname)) return;
+
+    const input = inputs.destinatario;
+    input.placeholder = "Consultando a Shopee...";
+    // Não sobrescreve um nome digitado pelo operador nem aplica um resultado
+    // atrasado a outro pedido ou a um formulário já fechado.
+    let editado = false;
+    const marcarEdicao = () => { editado = true; };
+    input.addEventListener("input", marcarEdicao);
+    try {
+      const nome = await consultarDestinatarioShopee(pedido);
+      if (!backdrop.isConnected) return;
+      if (String(inputs.order_id.value || "").trim().toUpperCase() !== pedido) {
+        input.placeholder = "ID alterado; confira o destinatário";
+        return;
+      }
+      if (!editado && !input.value.trim()) {
+        input.value = nome;
+        fields.destinatario = nome;
+        input.dispatchEvent(new Event("input", { bubbles: true }));
+      }
+      input.placeholder = "";
+    } catch (err) {
+      if (!backdrop.isConnected) return;
+      input.placeholder = "Informe manualmente (consulta indisponível)";
+      console.warn("[FLAG Croqui v1.2.6] Destinatário não localizado:", err.message);
+    } finally {
+      input.removeEventListener("input", marcarEdicao);
+    }
+  }
+
+  function readMeta(description, due = "") {
+    const d = String(description || "").replace(/\*{1,3}/g, "");
+    const grab = (re) => (d.match(re) || [])[1]?.trim() || "";
+    const parsed = officialDescription(description);
+    return {
+      order_id: grab(/(?:ID\s*(?:do|de)?\s*Pedido|Venda|Pedido)\s*:\s*([A-Z0-9#]+)/i),
+      quantity: croquiQuantity(description),
+      spec: parsed.spec || grab(/(?:ESPECIFICA[ÇC][ÃA]O|TIPO|PRODUTO)\s*:\s*([^\r\n]+)/i),
+      designer: grab(/(?:DESIGN(?:ER)?|DESENVOLVIDO POR)\s*:\s*([^\r\n]+)/i),
+      released: grab(/(?:LIBERADO|APROVADO EM|DATA DE APROVA[ÇC][ÃA]O)\s*:\s*([^\r\n]+)/i),
+      due: due ? new Date(due).toLocaleDateString("pt-BR") : "",
+      model: parsed.model,
+      destinatario: nomeDestinatarioShopee(description),
+      order_date: grab(/(?:DATA\s*(?:DO\s*PEDIDO)?|COMPRA EM)\s*:\s*([^\r\n]+)/i),
+      sedex: "false",
+      sedex_reason: "",
+    };
+  }
+
+  function serverCall(route, payload) {
+    return new Promise((resolve, reject) => {
+      let token = GM_getValue(TOKEN, "");
+      if (!token) {
+        token = (prompt("Cole o token do servidor Python Flag Brasil:", "") || "").trim();
+        if (token) GM_setValue(TOKEN, token);
+      }
+      if (!token) return reject(new Error("Token nao informado"));
+      GM_xmlhttpRequest({
+        method: "POST",
+        url: "http://127.0.0.1:18766" + route,
+        timeout: 30000,
+        headers: { "Content-Type": "application/json", "X-Flag-Token": token },
+        data: JSON.stringify(payload),
+        onload: (r) => {
+          let val = {};
+          try {
+            val = JSON.parse(r.responseText);
+          } catch {}
+          if (r.status === 401) GM_setValue(TOKEN, "");
+          if (r.status >= 200 && r.status < 300) resolve(val);
+          else reject(new Error(val.error || "HTTP " + r.status));
+        },
+        onerror: () => reject(new Error("Servidor offline; abra MENU_INSTALACAO.bat, opcao 3")),
+        ontimeout: () => reject(new Error("Servidor demorou a responder")),
+      });
+    });
+  }
+  function croquiStatus(jobId) {
+    return new Promise((resolve, reject) => {
+      const token = GM_getValue(TOKEN, "");
+      GM_xmlhttpRequest({
+        method: "GET",
+        url: "http://127.0.0.1:18766/croqui/status?job_id=" + encodeURIComponent(jobId),
+        timeout: 20000,
+        headers: { "X-Flag-Token": token },
+        onload: (r) => {
+          let data = {};
+          try {
+            data = JSON.parse(r.responseText);
+          } catch {}
+          if (r.status >= 200 && r.status < 300) resolve(data);
+          else
+            reject(
+              new Error(
+                (data.error || "HTTP " + r.status) + (data.detail ? " - " + data.detail : ""),
+              ),
+            );
+        },
+        onerror: () => reject(new Error("Nao foi possivel consultar o andamento do PDF.")),
+        ontimeout: () => reject(new Error("Servidor indisponivel para consulta de andamento.")),
+      });
+    });
+  }
+  function fetchPdfBinary(previewId) {
+    return new Promise((resolve, reject) => {
+      const token = GM_getValue(TOKEN, "");
+      GM_xmlhttpRequest({
+        method: "GET",
+        url: "http://127.0.0.1:18766/croqui/pdf?preview_id=" + encodeURIComponent(previewId),
+        headers: { "X-Flag-Token": token },
+        responseType: "arraybuffer",
+        timeout: 60000,
+        onload: (response) => {
+          if (response.status !== 200) {
+            reject(new Error("Falha ao receber PDF: HTTP " + response.status));
+          } else if (!response.response?.byteLength) {
+            reject(new Error("O servidor retornou um PDF vazio."));
+          } else {
+            resolve(new Blob([response.response], { type: "application/pdf" }));
+          }
+        },
+        onerror: () => reject(new Error("Falha ao transferir PDF binário.")),
+        ontimeout: () => reject(new Error("Transferência da prévia excedeu o tempo de rede.")),
+      });
+    });
+  }
+
+  async function awaitCroqui(jobId, notify) {
+    let failedPolls = 0;
+    let polls = 0;
+    for (;;) {
+      await pause(polls++ < 4 ? 500 : 1000);
+      let state;
+      try {
+        state = await croquiStatus(jobId);
+        failedPolls = 0;
+      } catch (e) {
+        failedPolls++;
+        notify("Aguardando resposta do servidor... tentativa " + failedPolls);
+        if (failedPolls >= 4) throw e;
+        continue;
+      }
+      if (state.state === "done") return state;
+      if (state.state === "error")
+        throw new Error(
+          (state.error || "Falha de geracao") + (state.detail ? " - " + state.detail : ""),
+        );
+      notify("Gerando PDF... " + (state.stage || "Processando arquivos do OneDrive"));
+    }
+  }
+  function showCroquiDialog(card) {
+    const info = artFromTitle(card.title);
+    if (!info.code) return alert("Titulo sem codigo de arte no inicio.");
+    const old = document.getElementById("flag-croqui-test-dialog");
+    old?.remove();
+    const backdrop = el(
+      "div",
+      "position:fixed;inset:0;background:#000b;z-index:2147483647;display:flex;align-items:center;justify-content:center;padding:18px;box-sizing:border-box",
+    );
+    backdrop.id = "flag-croqui-test-dialog";
+    const box = el(
+      "div",
+      "background:#171717;color:white;border:1px solid #555;border-radius:14px;padding:18px;max-width:460px;width:100%;max-height:90vh;overflow:auto;font:13px Arial,sans-serif",
+    );
+    const heading = el("h3", "margin:0 0 8px;color:#ffb26b");
+    heading.textContent = "CROQUI OFICIAL — CONFERÊNCIA";
+    box.append(heading);
+    const description = el("p", "color:#ccc;font-size:12px");
+    description.textContent = card.title + " | PDF de teste, sem modificar croqui oficial.";
+    box.append(description);
+    const identity = identityCheck(card.title, card.desc);
+    if (!identity.ok) box.append(mismatchBanner(identity));
+    const fields = readMeta(card.desc, card.due);
+    if (card.order) fields.order_id = card.order;
+    if (!fields.quantity) {
+      alert("Quantidade não identificada na descrição do Trello. Confira e informe antes de gerar o croqui.");
+    }
+    fields.designer = String(GM_getValue(LAST_DESIGNER, "") || fields.designer || "");
+    const today = new Date();
+    fields.released_iso = [
+      today.getFullYear(),
+      String(today.getMonth() + 1).padStart(2, "0"),
+      String(today.getDate()).padStart(2, "0"),
+    ].join("-");
+    const labels = [
+      ["order_id", "ID da compra"],
+      ["destinatario", "Quem recebe (destinatário Shopee)"],
+      ["due", "Data de entrega (DD/MM/AAAA)"],
+      ["quantity", "Quantidade"],
+      ["spec", "Especificacao"],
+      ["designer", "Design"],
+      ["released", "Liberado em (calendario)"],
+      ["order_date", "Data do pedido (opcional)"],
+    ];
+    const inputs = {};
+    for (const [key, label] of labels) {
+      const lab = el("label", "display:block;font-size:11px;color:#ccc;margin:9px 0 4px");
+      lab.textContent = label;
+      const input = el(
+        "input",
+        "display:block;width:100%;box-sizing:border-box;background:#262626;color:white;border:1px solid #666;padding:9px;border-radius:6px",
+      );
+      if (key === "released") {
+        input.type = "date";
+        input.lang = "pt-BR";
+        input.value = fields.released_iso;
+        input.title = "Selecione pelo calendario. Por padrao, a data de hoje.";
+      } else {
+        input.value = fields[key] || "";
+      }
+      if (key === "designer") {
+        input.addEventListener("input", () => GM_setValue(LAST_DESIGNER, input.value.trim()));
+        input.addEventListener("change", () => GM_setValue(LAST_DESIGNER, input.value.trim()));
+      }
+      box.append(lab, input);
+      inputs[key] = input;
+    }
+    // Mesmo preenchimento automático no Trello e na fila dentro da Shopee.
+    preencherDestinatarioAutomatico(fields, inputs, backdrop);
+    const modelLabel = el("label", "display:block;font-size:11px;color:#ccc;margin:9px 0 4px");
+    modelLabel.textContent = "Modelo do croqui oficial (conferir)";
+    const modelSelect = el(
+      "select",
+      "display:block;width:100%;background:#262626;color:white;border:1px solid #666;padding:9px;border-radius:6px",
+    );
+    for (const [v, l] of [
+      ["2.80", "2,80 m (Shopee azul-marinho)"],
+      ["2m", "2 m (Shopee verde + tarja)"],
+    ]) {
+      const opt = el("option");
+      opt.value = v;
+      opt.textContent = l;
+      modelSelect.append(opt);
+    }
+    modelSelect.value = fields.model;
+    box.append(modelLabel, modelSelect);
+    inputs.model = modelSelect;
+    const sedexLabel = el(
+      "label",
+      "display:flex;gap:7px;margin:10px 0;align-items:center;color:#ccc",
+    );
+    const sedexBox = document.createElement("input");
+    sedexBox.type = "checkbox";
+    sedexLabel.append(sedexBox, document.createTextNode("Marcar SEDEX no croqui oficial"));
+    box.append(sedexLabel);
+    const sedexReason = el(
+      "input",
+      "display:block;width:100%;box-sizing:border-box;background:#262626;color:white;border:1px solid #666;padding:9px;border-radius:6px",
+    );
+    sedexReason.placeholder = "Motivo SEDEX (opcional)";
+    box.append(sedexReason);
+    const approval = el(
+      "label",
+      "display:flex;gap:7px;align-items:center;margin:14px 0;color:#fff",
+    );
+    const check = document.createElement("input");
+    check.type = "checkbox";
+    approval.append(
+      check,
+      document.createTextNode("Conferi manualmente a aprovação e os dados deste pedido."),
+    );
+    box.append(approval);
+    const message = el("div", "color:#ffd08c;white-space:pre-wrap;margin:10px 0;font-size:11px");
+    message.textContent =
+      "Primeiro gere e confira a prévia. A impressão depende do leitor de PDF padrão do Windows.";
+    box.append(message);
+    const controls = el("div", "display:flex;flex-wrap:wrap;gap:7px;margin-top:12px");
+    let previewId = "";
+    const styles =
+      "background:#0c66e4;color:#fff;border:0;border-radius:6px;padding:9px;cursor:pointer;font-size:12px";
+    const actions = [];
+    function invalidate() {
+      previewId = "";
+      actions.forEach((x) => (x.disabled = true));
+      message.textContent = "Dados alterados. Gere nova prévia antes de salvar/imprimir.";
+    }
+    Object.values(inputs).forEach((x) => {
+      x.oninput = invalidate;
+      x.onchange = invalidate;
+    });
+    sedexBox.onchange = invalidate;
+    sedexReason.oninput = invalidate;
+    const previewBtn = btn("Gerar prévia PDF", styles, async () => {
+      if (!check.checked) {
+        message.textContent = "Confirme a conferência manual antes de gerar a prévia.";
+        return;
+      }
+      const values = Object.fromEntries(
+        Object.entries(inputs).map(([k, v]) => [k, v.value.trim()]),
+      );
+      if (/^\d{4}-\d{2}-\d{2}$/.test(values.released)) {
+        const [y, m, d] = values.released.split("-");
+        values.released = d + "/" + m + "/" + y;
+      }
+      values.sedex = String(sedexBox.checked);
+      values.sedex_reason = sedexReason.value.trim();
+      if (!values.destinatario && /^[A-Z0-9]{10,25}$/i.test(values.order_id) && /[A-Z]/i.test(values.order_id)) {
+        message.textContent = "Preencha Quem recebe: o croqui não pode usar o username como destinatário.";
+        return;
+      }
+      if (["order_id", "due", "quantity", "spec", "designer", "released"].some((k) => !values[k])) {
+        message.textContent = "Preencha os campos obrigatorios antes de gerar a previa.";
+        return;
+      }
+      const tab = window.open("about:blank", "_blank");
+      if (tab) {
+        // Nunca apresentar uma guia totalmente vazia: mostrar carregamento ou erro.
+        tab.document.title = "Flag Brasil - gerando croqui";
+        tab.document.body.style.cssText =
+          "background:#161b22;color:#fff;font:16px Arial;padding:40px";
+        tab.document.body.textContent =
+          "Flag Brasil - preparando o PDF de teste. Acompanhe o andamento na Shopee.";
+      }
+      message.textContent = "Solicitando geracao do PDF...";
+      previewBtn.disabled = true;
+      try {
+        const job = await serverCall("/croqui/preview", {
+          code: info.code,
+          username: info.username,
+          fields: values,
+          // Exclusão de #enviar deve ser aplicada pelo servidor Python; este sinal não a garante.
+          search_policy: { only_customer_folder: true, exclude_folder_names: ["#enviar"] },
+        });
+        if (!job.job_id) throw new Error("Servidor antigo detectado. Inicie servidor v1.2.0.");
+        const result = await awaitCroqui(job.job_id, (text) => {
+          message.textContent = text;
+        });
+        const pdfBlob = await fetchPdfBinary(result.preview_id);
+        const url = URL.createObjectURL(pdfBlob);
+        if (!tab || tab.closed) {
+          message.textContent =
+            "PDF gerado, mas a aba foi fechada ou o popup foi bloqueado. Gere novamente mantendo a aba aberta.";
+          return;
+        }
+        tab.location.replace(url);
+        previewId = result.preview_id;
+        actions.forEach((b) => (b.disabled = false));
+        message.textContent =
+          "Prévia pronta. " +
+          (typeof result.metrics?.geracao_total === "number"
+            ? "Geração: " + result.metrics.geracao_total.toFixed(1) + "s. "
+            : "") +
+          "JPGs: " +
+          result.image_names.join(" | ") +
+          (result.total_images > 12 ? " (mais de 12 imagens; confira o layout)" : "") +
+          "\nConfira o PDF antes de salvar ou imprimir.";
+      } catch (e) {
+        if (tab && !tab.closed) {
+          tab.document.title = "Erro ao gerar PDF";
+          tab.document.body.textContent = "Falha na geracao do PDF: " + e.message;
+        }
+        message.textContent = "ERRO: " + e.message;
+      } finally {
+        previewBtn.disabled = false;
+      }
+    });
+    controls.append(previewBtn);
+    for (const [label, action] of [
+      ["Salvar teste", "save"],
+      ["Imprimir", "print"],
+      ["Salvar + imprimir", "both"],
+    ]) {
+      const b = btn(label, styles, async () => {
+        if (!previewId || !check.checked) return;
+        if (!confirm("Confirmar " + label + " para " + card.title + "?")) return;
+        b.disabled = true;
+        try {
+          const r = await serverCall("/croqui/action", { preview_id: previewId, action });
+          message.textContent =
+            (r.saved ? "PDF salvo na mesma pasta do JPG/JPEG. " : "") +
+            (r.print_requested ? "Impressao solicitada ao Windows (verifique a impressora)." : "");
+        } catch (e) {
+          message.textContent = "ERRO: " + e.message;
+        } finally {
+          b.disabled = false;
+        }
+      });
+      b.disabled = true;
+      actions.push(b);
+      controls.append(b);
+    }
+    const close = btn(
+      "Fechar",
+      "background:#404040;color:white;border:0;border-radius:6px;padding:9px;cursor:pointer",
+      () => backdrop.remove(),
+    );
+    controls.append(close);
+    box.append(controls);
+    backdrop.append(box);
+    document.body.append(backdrop);
+    backdrop.onclick = (e) => {
+      if (e.target === backdrop) backdrop.remove();
+    };
+  }
+  async function croquiFromTrello(card) {
+    const c = getCreds();
+    try {
+      const data = await api(
+        "/cards/" + encodeURIComponent(card.cardId) + "?fields=name,desc,due,idBoard,idList",
+        c,
+      );
+      // Mesma regra do botão ✓ Confirmar croqui: todas as listas a
+      // partir de CANCELADOS PELA PLATAFORMA, pela posição real no Trello.
+      if (!(await canConfirmCroqui(data, c))) {
+        return alert(
+          "Gerar croqui está disponível a partir da lista " +
+          "CANCELADOS PELA PLATAFORMA e nas listas seguintes."
+        );
+      }
+      showCroquiDialog({ title: data.name, desc: data.desc, due: data.due, order: card.order });
+    } catch (e) {
+      alert("Nao consegui conferir a lista do card: " + e.message);
+    }
+  }
+
+  function cardDetails(modal) {
+    const text = String(modal.innerText || "").replace(/\*{1,3}/g, "");
+    const title =
+      modal
+        .querySelector('[data-testid="card-back-title"],[data-testid="card-title"],h1,h2')
+        ?.innerText?.trim() || "";
+    const buyer = (text.match(/Comprador\s*:\s*([^\r\n]+)/i) || [])[1]?.trim() || "";
+    const order = (text.match(/ID\s*do\s*Pedido\s*:\s*([A-Z0-9-]{8,})/i) || [])[1]?.trim() || "";
+    const cardId = location.pathname.match(/\/c\/([a-z0-9]+)/i)?.[1] || "";
+    return { title, buyer, order, cardId };
+  }
+  if (location.hostname === "trello.com") {
+    let lastSignature = "";
+    function openQueue(fromCard) {
+      const c = getCreds();
+      if (!c.key || !c.token) return alert("Clique em 🔑 Configurar Trello primeiro.");
+      if (!c.board) return alert("Abra o quadro da Shopee no Trello antes de continuar.");
+      GM_setValue(SESSION, { board: c.board, at: Date.now() });
+      if (fromCard) GM_setValue(REQUEST, { ...fromCard, at: Date.now() });
+      if (!window.open(CHAT + "#flag_fila_leve=1", "_blank"))
+        alert("Autorize pop-ups para trello.com.");
+    }
+    const launch = btn(
+      "⚙️",
+      "position:fixed;bottom:20px;right:76px;z-index:999999;width:46px;height:46px;border-radius:50%;border:2px solid #0856b5;background:#0c66e4;color:#fff;cursor:pointer;font-size:18px;display:flex;align-items:center;justify-content:center;padding:0;box-shadow:0 4px 12px #0008",
+      () => toggleMenu(),
+    );
+    launch.id = "flag-abrir-pastas-gear";
+    launch.title = "Flag Brasil - Fila Shopee";
+    document.body.append(launch);
+    function toggleMenu() {
+      const old = document.getElementById("flag-folder-menu");
+      if (old) {
+        old.remove();
+        return;
+      }
+      const box = el(
+        "div",
+        "position:fixed;right:76px;bottom:76px;z-index:999999;background:#111;color:white;border:1px solid #444;border-radius:12px;padding:12px;width:245px;display:flex;flex-direction:column;gap:9px;font:12px Arial;box-shadow:0 8px 24px #0009",
+      );
+      box.id = "flag-folder-menu";
+      const head = el("div", "display:flex;justify-content:space-between;align-items:center");
+      const label = el("strong", "color:#aaa;font-size:11px");
+      label.textContent = "⚙️ SCRIPTS SHOPEE";
+      head.append(
+        label,
+        btn(
+          "🔑",
+          "background:#333;border:0;color:white;border-radius:50%;height:28px;width:28px;cursor:pointer",
+          () => {
+            box.remove();
+            setup();
+          },
+        ),
+      );
+      box.append(
+        head,
+        btn("🔗 Abrir Fila Shopee", cssButton, () => {
+          box.remove();
+          openQueue();
+        }),
+      );
+      document.body.append(box);
+    }
+    function cards() {
+      const old = document.getElementById("flag-card-buttons");
+      const modal = [...document.querySelectorAll('[role="dialog"],.window')].find(
+        (x) => x.getClientRects().length && /Comprador\s*:/i.test(x.innerText || ""),
+      );
+      if (!modal || !location.pathname.includes("/c/")) {
+        old?.remove();
+        document.getElementById("flag-croqui-check")?.remove();
+        lastSignature = "";
+        return;
+      }
+      const d = cardDetails(modal),
+        check = identityCheck(d.title, modal.innerText || ""),
+        sig = JSON.stringify([d.cardId, d.order, d.title, d.buyer, check.label, check.descBuyer, check.ok]);
+      if (!d.title || !d.cardId) return;
+      if (old && sig === lastSignature) return;
+      lastSignature = sig;
+      old?.remove();
+      document.getElementById("flag-croqui-check")?.remove();
+      const row = el(
+        "div",
+        "display:flex;gap:6px;flex-wrap:wrap;padding:8px 0;margin:10px 0;border-top:1px solid #555",
+      );
+      row.id = "flag-card-buttons";
+      const copy = btn("Copiar usuário", cssButton, async () => {
+        if (!d.buyer) return alert("Usuario nao identificado");
+        try {
+          await navigator.clipboard.writeText(d.buyer);
+        } catch {
+          prompt("Copie:", d.buyer);
+        }
+      });
+      const auto = btn(
+        "Busca auto: " + (GM_getValue(AUTO, false) ? "ON" : "OFF"),
+        cssButton,
+        () => {
+          const next = !GM_getValue(AUTO, false);
+          GM_setValue(AUTO, next);
+          auto.textContent = "Busca auto: " + (next ? "ON" : "OFF");
+          auto.style.background = next ? "#16803c" : "#aa2626";
+          if (next && d.buyer && d.order) GM_setValue(REQUEST, { ...d, at: Date.now() });
+        },
+      );
+      auto.style.background = GM_getValue(AUTO, false) ? "#16803c" : "#aa2626";
+      row.append(
+        copy,
+        auto,
+        btn("Abrir Chat", cssButton, () => openQueue(d)),
+        btn("📁 Abrir Pasta", cssButton, () => folder(d.title)),
+        btn("🧾 Croqui", cssButton, () => croquiFromTrello(d)),
+      );
+      const heading = modal.querySelector(
+        '[data-testid="card-back-title"],[data-testid="card-title"],h1,h2',
+      );
+      if (heading) heading.insertAdjacentElement("afterend", row);
+      else modal.prepend(row);
+      const tool = el("div", "display:flex;gap:7px;align-items:center;flex-wrap:wrap;margin:8px 0");
+      tool.id = "flag-croqui-check";
+      const status = el("span", "font:11px Arial;color:#aaa");
+      status.textContent = "Verificando no Trello...";
+      const mark = btn(
+        "✓ Confirmar croqui",
+        "background:#444;color:white;border:1px solid #888;border-radius:7px;padding:7px 9px;cursor:pointer;font:bold 12px Arial",
+        () =>
+          confirmCroqui(d.cardId, mark, () => {
+            status.textContent = "Confirmado no Trello";
+          }),
+      );
+      tool.append(mark, status);
+      if (!check.ok) tool.append(mismatchBanner(check));
+      if (heading) heading.insertAdjacentElement("afterend", tool);
+      else modal.prepend(tool);
+      // Só exibe a confirmação nas listas permitidas, inclusive no card aberto.
+      mark.style.display = "none";
+      status.textContent = "Verificando lista e etiqueta...";
+
+      const credentials = getCreds();
+      if (credentials.key && credentials.token) {
+        api(
+          "/cards/" + encodeURIComponent(d.cardId) + "?fields=idBoard,idList,idLabels",
+          credentials,
+        )
+          .then(async (card) => {
+            const eligible = await canConfirmCroqui(card, credentials);
+            if (!tool.isConnected) return;
+
+            if (!eligible) {
+              status.textContent = "";
+              return;
+            }
+
+            mark.style.display = "";
+
+            const labels = await api(
+              "/boards/" + encodeURIComponent(card.idBoard) + "/labels?fields=name&limit=1000",
+              credentials,
+            );
+            if (!tool.isConnected) return;
+
+            const label = labels.find((item) => norm(item.name) === "croqui feito");
+            const labeled = Boolean(label && (card.idLabels || []).includes(label.id));
+            const boardLists = await getOrderedLists(card.idBoard, credentials);
+            const destination = encontrarListaConferindo(boardLists);
+            const done = labeled && card.idList === destination.id;
+            mark.textContent = done
+              ? "✓ CROQUI FEITO"
+              : labeled
+                ? "↻ CONCLUIR ENVIO"
+                : "✓ Confirmar croqui";
+            mark.style.background = done ? "#168547" : labeled ? "#b46b06" : "#444";
+            status.textContent = done
+              ? "Confirmado e em CONFERINDO"
+              : labeled
+                ? "Etiqueta aplicada; falta enviar a CONFERINDO"
+                : "Ainda não confirmado";
+          })
+          .catch((error) => {
+            if (tool.isConnected) {
+              status.textContent = "Erro ao consultar status: " + error.message;
+            }
+          });
+      } else {
+        status.textContent = "Configure o Trello para consultar o croqui";
+      }
+
+      if (GM_getValue(AUTO, false) && d.buyer && d.order)
+        GM_setValue(REQUEST, { ...d, at: Date.now() });
+    }
+    setInterval(cards, 1000);
+    cards();
+    return;
+  }
+  if (
+    location.hostname !== "seller.shopee.com.br" ||
+    !new URLSearchParams(location.hash.slice(1)).has("flag_fila_leve")
+  )
+    return;
+  const session = GM_getValue(SESSION, {});
+  if (!session.board || Date.now() - session.at > 86400000) return;
+  const state = {
+    items: [],
+    visible: [],
+    active: "",
+    busy: false,
+    filter: "",
+    completed: new Set(),
+    list: "",
+    lists: [],
+    doneLabelId: "",
+    confirmationListIds: new Set(),
+  };
+  const colors = {
+    late: "#db4646",
+    today: "#ed8323",
+    soon: "#ecc44c",
+    future: "#61ae4d",
+    none: "#555",
+  };
+  const localDate = (d) => {
+    d = new Date(d);
+    return (
+      d.getFullYear() +
+      "-" +
+      String(d.getMonth() + 1).padStart(2, "0") +
+      "-" +
+      String(d.getDate()).padStart(2, "0")
+    );
+  };
+  function category(due) {
+    if (!due) return "none";
+    const d = localDate(due),
+      now = localDate(new Date());
+    if (d < now) return "late";
+    if (d === now) return "today";
+    return (new Date(d + "T12:00") - new Date(now + "T12:00")) / 86400000 <= 2 ? "soon" : "future";
+  }
+  function parse(c) {
+    const t = String(c.desc || "").replace(/\*{1,3}/g, "");
+    const b = t.match(/(?:Comprador|Cliente|Buyer)\s*:\s*([^\r\n]+)/i);
+    const p = t.match(
+      /(?:ID\s*(?:do|de)?\s*Pedido|Order\s*ID)\s*:\s*#?\s*([A-Z0-9][A-Z0-9-]{7,})/i,
+    );
+    const product = t.match(
+      /(?:ID\s*(?:do|de)?\s*Produto|Product\s*ID)\s*:\s*#?\s*([A-Z0-9][A-Z0-9-]{3,})/i,
+    );
+    return {
+      id: c.id,
+      title: c.name || "",
+      desc: c.desc || "",
+      buyer: b?.[1]?.trim() || "",
+      order: p?.[1] || "",
+      due: c.due || null,
+      valid: !!(b && p),
+      customer: !!(p || product),
+      idLabels: c.idLabels || [],
+    };
+  }
+  const panel = el(
+    "aside",
+    "position:fixed;right:12px;top:70px;width:320px;height:min(650px,calc(100vh - 24px));max-width:calc(100vw - 24px);z-index:2147483600;background:#141414;color:white;border:1px solid #444;border-radius:12px;padding:12px;box-shadow:0 10px 30px #0008;font:12px Arial;box-sizing:border-box;display:flex;flex-direction:column;gap:9px",
+  );
+  const bar = el(
+    "div",
+    "display:flex;align-items:center;justify-content:space-between;cursor:move;user-select:none;touch-action:none",
+  );
+  const title = el("b", "color:#ffab73;font-size:13px");
+  title.textContent = "📋 FILA SHOPEE | TRELLO";
+  const body = el("div", "display:flex;flex-direction:column;gap:8px;min-height:0;flex:1");
+  let minimized = false;
+  const min = btn(
+    "−",
+    "background:#282828;color:#fff;border:1px solid #555;border-radius:5px;padding:5px 10px;cursor:pointer",
+    () => {
+      minimized = !minimized;
+      body.style.display = minimized ? "none" : "flex";
+      panel.style.height = minimized ? "auto" : "min(650px,calc(100vh - 24px))";
+      min.textContent = minimized ? "+" : "−";
+      savePosition();
+    },
+  );
+  bar.append(title, min);
+  panel.append(bar, body);
+  const uiKey = PREFIX + "ui_position";
+  function fit(x, y) {
+    return {
+      x: Math.max(0, Math.min(x, innerWidth - panel.offsetWidth)),
+      y: Math.max(0, Math.min(y, innerHeight - panel.offsetHeight)),
+    };
+  }
+  function savePosition() {
+    const r = panel.getBoundingClientRect();
+    GM_setValue(uiKey, { x: r.left, y: r.top, minimized });
+  }
+  let drag = null;
+  bar.onpointerdown = (e) => {
+    if (e.button !== 0 || e.target.closest("button")) return;
+    const r = panel.getBoundingClientRect();
+    drag = { id: e.pointerId, dx: e.clientX - r.left, dy: e.clientY - r.top };
+    bar.setPointerCapture(e.pointerId);
+  };
+  bar.onpointermove = (e) => {
+    if (!drag || drag.id !== e.pointerId) return;
+    const q = fit(e.clientX - drag.dx, e.clientY - drag.dy);
+    panel.style.left = q.x + "px";
+    panel.style.top = q.y + "px";
+    panel.style.right = "auto";
+  };
+  bar.onpointerup = (e) => {
+    if (drag && drag.id === e.pointerId) {
+      drag = null;
+      savePosition();
+    }
+  };
+  bar.onpointercancel = () => {
+    drag = null;
+  };
+  const top = el("div", "display:flex;gap:5px");
+  const lists = el(
+    "select",
+    "flex:1;min-width:0;background:#252525;color:white;border:1px solid #555;border-radius:6px;padding:8px",
+  );
+  const refresh = btn(
+    "↻",
+    "background:#ee4d2d;color:white;border:0;border-radius:6px;padding:8px;cursor:pointer",
+    () => loadCards(),
+  );
+  top.append(lists, refresh);
+  const search = el(
+    "input",
+    "background:#252525;color:white;border:1px solid #555;border-radius:6px;padding:8px;box-sizing:border-box;width:100%",
+  );
+  search.placeholder = "Pesquisar cliente, card ou pedido";
+  search.oninput = () => {
+    state.filter = norm(search.value);
+    render();
+  };
+  const summary = el("div", "font-size:11px;white-space:pre-wrap;color:#ccc");
+  const legend = el("div", "font-size:10px;color:#aaa");
+  legend.textContent = "🔴 Atrasado · 🟠 Hoje · 🟡 Próximo · 🟢 Futuro · ⚪ Sem data";
+  const rows = el(
+    "div",
+    "display:flex;flex-direction:column;gap:5px;overflow:auto;min-height:70px;flex:1",
+  );
+  const status = el(
+    "div",
+    "color:#ffd68f;font-size:11px;white-space:pre-wrap;max-height:75px;overflow:auto",
+  );
+  const nav = el("div", "display:flex;gap:6px");
+  nav.append(
+    btn("◀ Anterior", cssButton, () => move(-1)),
+    btn("Próximo ▶", cssButton, () => move(1)),
+  );
+  body.append(top, search, summary, legend, rows, status, nav);
+  document.body.append(panel);
+  const saved = GM_getValue(uiKey, {});
+  if (Number.isFinite(saved.x) && Number.isFinite(saved.y)) {
+    const q = fit(saved.x, saved.y);
+    panel.style.left = q.x + "px";
+    panel.style.top = q.y + "px";
+    panel.style.right = "auto";
+  }
+  if (saved.minimized) min.click();
+  function note(t) {
+    status.textContent = t;
+  }
+  function render() {
+    state.visible = state.items.filter(
+      (x) => !state.filter || norm(x.title + " " + x.buyer + " " + x.order).includes(state.filter),
+    );
+    const count = { late: 0, today: 0, soon: 0, future: 0, none: 0 };
+    state.items.forEach((x) => count[category(x.due)]++);
+    summary.textContent =
+      "Total: " +
+      state.items.length +
+      "  |  Visíveis: " +
+      state.visible.length +
+      "  |  Localizáveis: " +
+      state.items.filter((x) => x.valid).length +
+      "\n🔴 " +
+      count.late +
+      "  🟠 " +
+      count.today +
+      "  🟡 " +
+      count.soon +
+      "  🟢 " +
+      count.future +
+      "  ⚪ " +
+      count.none;
+    rows.replaceChildren();
+    for (const x of state.visible) {
+      const line = el(
+        "div",
+        "background:#222;border:1px solid " +
+          (x.id === state.active ? "#fff" : "#444") +
+          ";border-left:5px solid " +
+          colors[category(x.due)] +
+          ";border-radius:7px;padding:7px;display:flex;align-items:center;gap:5px",
+      );
+      const info = el("div", "flex:1;min-width:0");
+      const buyer = el(
+        "div",
+        "font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap",
+      );
+      buyer.textContent = x.buyer || x.title;
+      const identity = identityCheck(x.title, x.desc);
+      const buyerLine = el("div", "display:flex;align-items:center;gap:6px");
+      buyerLine.append(buyer);
+      info.append(buyerLine);
+      if (state.confirmationListIds.has(state.list)) {
+        const labeled = !!state.doneLabelId && x.idLabels.includes(state.doneLabelId);
+        const confirmed =
+          labeled && norm(lists.options[lists.selectedIndex]?.textContent).startsWith("conferindo");
+        const confirmButton = btn(
+          confirmed ? "✓" : labeled ? "↻" : "✓?",
+          "background:" +
+            (confirmed ? "#168547" : labeled ? "#b46b06" : "#555") +
+            ";color:white;border:1px solid #999;border-radius:5px;padding:4px 6px;cursor:pointer;flex-shrink:0;font:bold 12px Arial",
+          () =>
+            confirmCroqui(x.id, confirmButton, () => {
+              loadCards();
+            }),
+        );
+        confirmButton.title = confirmed
+          ? "Croqui feito e na lista CONFERINDO"
+          : labeled
+            ? "Etiqueta aplicada, falta enviar para CONFERINDO"
+            : "Confirmar croqui feito e impresso";
+        buyerLine.append(confirmButton);
+      }
+      if (!identity.ok) info.append(mismatchBanner(identity));
+      const due = el("div", "color:#aaa;font-size:10px;overflow:hidden;white-space:nowrap");
+      due.textContent =
+        (x.due ? new Date(x.due).toLocaleDateString("pt-BR") : "Sem data") +
+        " · " +
+        (x.order || "Sem ID");
+      info.append(due);
+      const folderButton = btn(
+        "📁",
+        "background:#333;border:1px solid #555;border-radius:5px;color:white;padding:6px;cursor:pointer",
+        () => folder(x.title),
+      );
+      folderButton.title = "Abrir pasta no Windows";
+      const locate = btn(
+        state.completed.has(x.id) ? "✓" : "Localizar",
+        "background:#ee4d2d;border:0;border-radius:5px;color:white;padding:6px;cursor:pointer;font-size:10px",
+        () => select(x),
+      );
+      locate.disabled = !x.valid || state.busy;
+      const croqui = btn(
+        "🧾",
+        "background:#333;border:1px solid #555;border-radius:5px;color:white;padding:6px;cursor:pointer",
+        () => {
+          if (!state.confirmationListIds.has(state.list)) {
+            note(
+              "Gerar croqui está disponível a partir de " +
+              "CANCELADOS PELA PLATAFORMA e nas listas seguintes."
+            );
+            return;
+          }
+          showCroquiDialog(x);
+        },
+      );
+      croqui.title = "Gerar croqui - revisar, salvar e imprimir";
+      line.append(info, folderButton, croqui, locate);
+      rows.append(line);
+    }
+  }
+  async function loadLists() {
+    try {
+      const c = getCreds();
+      if (!c.key || !c.token) throw Error("Configure credenciais na engrenagem do Trello.");
+      note("Carregando listas do Trello...");
+      state.lists = await getOrderedLists(session.board, c);
+      state.confirmationListIds = eligibleListIds(state.lists);
+
+      if (!state.confirmationListIds.size) {
+        note(
+          "A lista CANCELADOS PELA PLATAFORMA não foi encontrada. " +
+            "Verifique o nome ou a posição no quadro.",
+        );
+      }
+      lists.replaceChildren();
+      for (const l of state.lists) {
+        const o = document.createElement("option");
+        o.value = l.id;
+        o.textContent = l.name;
+        lists.append(o);
+      }
+      const previous = GM_getValue(PREFIX + "previous_list", "");
+      state.list =
+        state.lists.find((l) => l.id === previous)?.id ||
+        state.lists.find((l) => norm(l.name).startsWith("aguardando aprovacao"))?.id ||
+        state.lists[0]?.id;
+      if (!state.list) throw Error("Nenhuma lista encontrada");
+      lists.value = state.list;
+      await loadCards();
+    } catch (e) {
+      note("Erro: " + e.message);
+    }
+  }
+  async function loadCards() {
+    state.list = lists.value || state.list;
+    if (!state.list) return;
+    try {
+      note("Carregando clientes...");
+      GM_setValue(PREFIX + "previous_list", state.list);
+      const cred = getCreds();
+      if (state.confirmationListIds.has(state.list)) {
+        const labels = await api(
+          "/boards/" + encodeURIComponent(session.board) + "/labels?fields=name&limit=1000",
+          cred,
+        );
+        state.doneLabelId = labels.find((l) => norm(l.name) === "croqui feito")?.id || "";
+      } else state.doneLabelId = "";
+      const raw = await api(
+        "/lists/" +
+          encodeURIComponent(state.list) +
+          "/cards?fields=name,desc,due,url,idLabels&filter=open",
+        cred,
+      );
+      state.items = raw
+        .map(parse)
+        .filter((x) => x.customer)
+        .sort((a, b) => (!a.due ? 1 : !b.due ? -1 : new Date(a.due) - new Date(b.due)));
+      render();
+      note(
+        "Cards de organização ocultos: " +
+          (raw.length - state.items.length) +
+          ". Selecione Localizar para buscar conversas.",
+      );
+    } catch (e) {
+      note("Erro ao carregar clientes: " + e.message);
+    }
+  }
+  lists.onchange = () => loadCards();
+  function move(step) {
+    if (!state.visible.length) return;
+    const ix = state.visible.findIndex((x) => x.id === state.active);
+    select(state.visible[Math.max(0, Math.min(state.visible.length - 1, ix + step))]);
+  }
+  function visible(x) {
+    return !!(x && x.getClientRects().length && x.getBoundingClientRect().width > 0);
+  }
+  function findInput() {
+    const options = [...document.querySelectorAll("input")].filter(
+      (x) => visible(x) && !panel.contains(x),
+    );
+    const sorted = options
+      .map((x) => {
+        const text = [x.placeholder, x.getAttribute("aria-label"), x.getAttribute("title")]
+          .join(" ")
+          .toLowerCase();
+        let score = /pesquis|buscar|search|cliente|conversa|pedido/.test(text) ? 20 : 0;
+        if (x.type === "search") score += 15;
+        if (/mensagem|message|enviar/.test(text)) score = -100;
+        if (x.getBoundingClientRect().left < 500) score += 5;
+        return { x, score };
+      })
+      .sort((a, b) => b.score - a.score);
+    return sorted[0]?.score >= 7 ? sorted[0].x : null;
+  }
+  function fillInput(input, value) {
+    const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")?.set;
+    if (!setter) throw Error("Campo nao editavel");
+    input.focus();
+    setter.call(input, value);
+    input.dispatchEvent(new Event("input", { bubbles: true }));
+    input.dispatchEvent(new Event("change", { bubbles: true }));
+  }
+  function resultClick(item) {
+    const buyer = norm(item.buyer),
+      order = norm(item.order),
+      possible = [];
+    for (const e of document.querySelectorAll("span,p,div,li")) {
+      if (!visible(e) || panel.contains(e) || norm(e.textContent) !== buyer) continue;
+      for (let p = e, n = 0; p && p !== document.body && n < 6; p = p.parentElement, n++) {
+        const r = p.getBoundingClientRect(),
+          txt = norm(p.innerText || "");
+        if (
+          r.width < 110 ||
+          r.width > 550 ||
+          r.height < 25 ||
+          r.height > 210 ||
+          !txt.includes(buyer)
+        )
+          continue;
+        possible.push({ p, score: Number(txt.includes(order)), area: r.width * r.height });
+      }
+    }
+    possible.sort((a, b) => b.score - a.score || a.area - b.area);
+    if (!possible.length) return false;
+    const target = possible[0].p;
+    target.scrollIntoView({ block: "nearest" });
+    (target.closest('button,[role="button"],[tabindex="0"]') || target).click();
+    return true;
+  }
+  function activeBuyer() {
+    for (const selector of [
+      ".UcYjICexD_",
+      '[data-testid="conversation-header"]',
+      '[class*="chat-header"]',
+    ]) {
+      const e = document.querySelector(selector);
+      if (visible(e) && !panel.contains(e) && e.textContent?.trim()) return norm(e.textContent);
+    }
+    return "";
+  }
+  async function select(item) {
+    if (state.busy || !item?.valid) return;
+    state.busy = true;
+    state.active = item.id;
+    render();
+    note("Pesquisando " + item.buyer + "...");
+    try {
+      let input = findInput();
+      if (!input) {
+        const tab = [...document.querySelectorAll('button,[role="tab"]')].find((x) =>
+          /todos os chats|all chats/i.test(x.textContent || ""),
+        );
+        if (tab) {
+          tab.click();
+          await pause(850);
+          input = findInput();
+        }
+      }
+      if (!input) throw Error('Abra "Todos os Chats" e clique novamente em Localizar.');
+      fillInput(input, item.order);
+      let clicked = false;
+      for (let i = 0; i < 12; i++) {
+        await pause(600);
+        if (resultClick(item)) {
+          clicked = true;
+          break;
+        }
+      }
+      if (!clicked) throw Error("Conversa nao encontrada pelo pedido.");
+      await pause(850);
+      const active = activeBuyer();
+      if (!active || !active.includes(norm(item.buyer)))
+        throw Error("Nao consegui confirmar o comprador na conversa aberta.");
+      const displayed = document.querySelector(".H3yGQe9QZ2")?.textContent || "";
+      if (displayed && !norm(displayed).includes(norm(item.order)))
+        throw Error("ID do pedido diferente da conversa.");
+      note(
+        displayed
+          ? "Conversa identificada: " + item.buyer
+          : "Comprador identificado; confirme manualmente o numero do pedido.",
+      );
+      state.completed.add(item.id);
+    } catch (e) {
+      note("ERRO: " + e.message);
+    } finally {
+      state.busy = false;
+      render();
+    }
+  }
+  let lastRequest = 0;
+  function handleRequest(r) {
+    if (!r?.at || r.at <= lastRequest) return;
+    lastRequest = r.at;
+    const x = state.items.find((x) => x.order === r.order) || {
+      id: r.cardId || r.order,
+      title: r.title,
+      buyer: r.buyer,
+      order: r.order,
+      valid: true,
+    };
+    select(x);
+  }
+  GM_addValueChangeListener(REQUEST, (_key, _old, r) => handleRequest(r));
+  loadLists().then(() => {
+    const r = GM_getValue(REQUEST, null);
+    if (r && Date.now() - r.at < 60000) handleRequest(r);
+  });
+})();
