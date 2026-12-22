@@ -1,0 +1,945 @@
+// ==UserScript==
+// @name         FLAG BRASIL - Mercado Livre + Croqui
+// @namespace    flag-brasil-croqui-ml
+// @version      1.3.4
+// @description  Pedidos ML: Trello, pasta OneDrive, previa PDF, impressao e controle CROQUI FEITO.
+// @match        https://trello.com/*
+// @match        https://vendedores.mercadolivre.com.br/vendas/novo/mensagens/*
+// @grant        GM_getValue
+// @grant        GM_setValue
+// @grant        GM_xmlhttpRequest
+// @connect      api.trello.com
+// @connect      127.0.0.1
+// @run-at       document-idle
+// ==/UserScript==
+(() => {
+    'use strict';
+
+    // ========================================================
+    // CONFIGURACAO E CONSTANTES
+    // ========================================================
+    const LOCAL = 'http://127.0.0.1:18766';
+    const BOARD_NAME = 'clientes mercado livre';
+    const ML_CHAT = 'https://vendedores.mercadolivre.com.br/vendas/novo/mensagens/';
+    const PREFIX = 'flagbrasil_ml_croqui_';
+    const KEYS = {
+        trelloKey: PREFIX + 'trello_key',
+        trelloToken: PREFIX + 'trello_token',
+        serverToken: PREFIX + 'server_token',
+        designer: PREFIX + 'designer',
+        panelPosition: PREFIX + 'panel_position',
+        panelMinimized: PREFIX + 'panel_minimized'
+    };
+    const running = new Set();
+    let boardCache = null;
+    let activeCard = null;
+    let lastTrelloPath = '';
+
+    const norm = value => String(value || '')
+        .normalize('NFD').replace(/[\u0300-\u036f]/g, '')
+        .toLowerCase().replace(/[^a-z0-9]/g, '');
+
+    const styleButton = 'border:0;border-radius:7px;padding:8px 10px;' +
+        'background:#ffe600;color:#262626;font:bold 12px Arial;cursor:pointer';
+
+    function el(tag, css = '', text = '') {
+        const node = document.createElement(tag);
+        if (css) node.style.cssText = css;
+        if (text) node.textContent = text;
+        return node;
+    }
+
+    function button(label, onClick, css = styleButton) {
+        const element = el('button', css, label);
+        element.type = 'button';
+        element.addEventListener('click', onClick);
+        return element;
+    }
+
+    function notify(message) {
+        const node = document.getElementById('flag-ml-status');
+        if (node) node.textContent = message;
+    }
+
+    function request(method, url, body, opts = {}) {
+        return new Promise((resolve, reject) => {
+            GM_xmlhttpRequest({
+                method,
+                url,
+                timeout: opts.timeout || 25000,
+                headers: opts.headers || {},
+                data: body == null ? undefined : JSON.stringify(body),
+                responseType: opts.responseType,
+                onload: response => {
+                    if (response.status < 200 || response.status >= 300) {
+                        let detail = '';
+                        try { detail = JSON.parse(response.responseText).error || ''; } catch (_) {}
+                        const source = url.startsWith('https://api.trello.com/')
+                            ? 'Trello' : url.startsWith(LOCAL) ? 'Servidor local' : 'Requisição';
+                        const advice = response.status === 401
+                            ? (source === 'Trello'
+                                ? 'API Key ou token Trello inválido/expirado. Abra ⚙ Configurar.'
+                                : 'Token local incorreto. Abra ⚙ Configurar e consulte a opção 8 do servidor.')
+                            : '';
+                        reject(new Error(source + ': HTTP ' + response.status +
+                            (detail ? ' — ' + detail : '') + (advice ? '. ' + advice : '')));
+                        return;
+                    }
+                    if (opts.responseType === 'arraybuffer') {
+                        resolve(response.response);
+                        return;
+                    }
+                    try {
+                        resolve(response.responseText ? JSON.parse(response.responseText) : {});
+                    } catch (_) {
+                        reject(new Error('Resposta invalida do servidor'));
+                    }
+                },
+                onerror: () => reject(new Error('Nao foi possivel estabelecer conexao')),
+                ontimeout: () => reject(new Error('Servidor nao respondeu'))
+            });
+        });
+    }
+
+    function credentials() {
+        let key = String(GM_getValue(KEYS.trelloKey, '') || '').trim();
+        let token = String(GM_getValue(KEYS.trelloToken, '') || '').trim();
+
+        if (!key) {
+            key = (prompt('Mercado Livre: cole a API KEY do Trello:', '') || '').trim();
+            if (key) GM_setValue(KEYS.trelloKey, key);
+        }
+        if (!token) {
+            token = (prompt('Mercado Livre: cole o TOKEN do Trello:', '') || '').trim();
+            if (token) GM_setValue(KEYS.trelloToken, token);
+        }
+        if (!key || !token) throw Error('Credenciais Trello nao configuradas');
+        return { key, token };
+    }
+
+    function localToken() {
+        let token = String(GM_getValue(KEYS.serverToken, '') || '').trim();
+        if (!token) {
+            token = (prompt('Cole o token do servidor (opcao 8 no menu):', '') || '').trim();
+            if (token) GM_setValue(KEYS.serverToken, token);
+        }
+        if (!token) throw Error('Token do servidor nao configurado');
+        return token;
+    }
+
+    function trello(method, path, params = {}) {
+        const cred = credentials();
+        const url = new URL('https://api.trello.com/1' + path);
+        url.searchParams.set('key', cred.key);
+        url.searchParams.set('token', cred.token);
+        Object.entries(params).forEach(([key, value]) => url.searchParams.set(key, String(value)));
+        return request(method, url.href);
+    }
+
+    function server(method, path, payload, options = {}) {
+        return request(method, LOCAL + path, payload, {
+            timeout: options.timeout || 30000,
+            responseType: options.responseType,
+            headers: {
+                'X-Flag-Token': localToken(),
+                ...(payload ? { 'Content-Type': 'application/json' } : {})
+            }
+        });
+    }
+
+    // ========================================================
+    // CONFIGURACAO DE CREDENCIAIS (SEM EXPOR TOKENS NA TELA)
+    // ========================================================
+    function configureCredentials() {
+        document.getElementById('flag-ml-settings')?.remove();
+
+        const overlay = el('div',
+            'position:fixed;inset:0;z-index:2147483647;background:#000b;' +
+            'display:flex;align-items:center;justify-content:center;padding:14px');
+        overlay.id = 'flag-ml-settings';
+        const panel = el('div',
+            'width:430px;max-width:95vw;max-height:90vh;overflow:auto;' +
+            'background:#23262c;color:white;border:1px solid #777;border-radius:12px;' +
+            'padding:18px;font:13px Arial;box-shadow:0 9px 32px #0009');
+        panel.append(el('h3', 'margin:0 0 8px;color:#ffe600',
+            '⚙ Configuração — Mercado Livre'));
+        panel.append(el('p','font-size:11px;line-height:1.5;color:#cdd3d9',
+            'O Trello usa API Key + token de acesso. O servidor local usa outro token. ' +
+            'Os três campos permanecem salvos apenas neste perfil do Tampermonkey.'));
+
+        const inputs = {};
+        const descriptions = [
+            [KEYS.trelloKey, 'API Key do Trello'],
+            [KEYS.trelloToken, 'Token de acesso do Trello'],
+            [KEYS.serverToken, 'Token do servidor local (menu opção 8)']
+        ];
+        for (const [key, label] of descriptions) {
+            panel.append(el('label','display:block;font-size:12px;margin:12px 0 5px',label));
+            const input = el('input',
+                'width:100%;box-sizing:border-box;border:1px solid #777;' +
+                'background:#17191d;color:white;border-radius:6px;padding:9px');
+            input.type = 'password';
+            input.autocomplete = 'off';
+            input.spellcheck = false;
+            input.value = String(GM_getValue(key,'') || '');
+            panel.append(input);
+            inputs[key] = input;
+        }
+        const status = el('div','min-height:30px;margin:10px 0;white-space:pre-wrap;' +
+            'font-size:12px;color:#ffe08b','Preencha e clique em Salvar e testar.');
+        panel.append(status);
+
+        const buttons = el('div','display:flex;gap:8px;flex-wrap:wrap');
+        const save = button('Salvar e testar',async () => {
+            const next = {};
+            for (const [key, input] of Object.entries(inputs)) {
+                next[key] = input.value.trim();
+                if (!next[key]) {
+                    status.textContent = 'Preencha os três campos antes de testar.';
+                    return;
+                }
+            }
+            for (const [key, value] of Object.entries(next)) GM_setValue(key,value);
+            boardCache = null;
+            activeCard = null;
+            save.disabled = true;
+            status.textContent = 'Testando acesso ao Trello e ao servidor local...';
+            const outcomes = [];
+            try {
+                const user = await trello('GET','/members/me',{fields:'id,username'});
+                outcomes.push('✓ Trello: acesso autorizado (' + (user.username || 'usuário') + ')');
+            } catch (error) {
+                outcomes.push('✕ Trello: ' + error.message);
+            }
+            try {
+                const info = await server('POST','/open-folder',{
+                    platform:'ml',code:'A000000R',username:'__teste_token__'
+                });
+                outcomes.push('✓ Servidor local: acesso autorizado');
+            } catch (error) {
+                // Um erro 400, 404 ou 409 é esperado no teste sem pasta real.
+                const response = String(error.message || error);
+                if (/Servidor local: HTTP (400|404|409)/.test(response)) {
+                    outcomes.push('✓ Servidor local: token aceito e porta 18766 acessível');
+                } else {
+                    outcomes.push('✕ Servidor local: ' + response);
+                }
+            }
+            status.textContent = outcomes.join('\n');
+            save.disabled = false;
+        });
+        buttons.append(
+            save,
+            button('Fechar', () => overlay.remove(),
+                'border:1px solid #777;background:#444;color:white;' +
+                'padding:8px 12px;border-radius:6px;cursor:pointer')
+        );
+        panel.append(buttons);
+        overlay.append(panel);
+        document.body.append(overlay);
+    }
+
+    // ========================================================
+    // MOVIMENTAÇÃO DO PAINEL
+    // Arraste pelo fundo, título ou qualquer área não interativa.
+    // ========================================================
+    function enablePanelDrag(panel) {
+        const saved = GM_getValue(KEYS.panelPosition, null);
+
+        function clampPosition(left, top) {
+            const maxLeft = Math.max(4, window.innerWidth - panel.offsetWidth - 4);
+            const maxTop = Math.max(4, window.innerHeight - panel.offsetHeight - 4);
+            return {
+                left: Math.max(4,Math.min(maxLeft,left)),
+                top: Math.max(4,Math.min(maxTop,top))
+            };
+        }
+        function applyPosition(left, top) {
+            const value = clampPosition(left, top);
+            panel.style.left = value.left + 'px';
+            panel.style.top = value.top + 'px';
+            panel.style.right = 'auto';
+            panel.style.bottom = 'auto';
+        }
+        if (saved && Number.isFinite(saved.left) && Number.isFinite(saved.top)) {
+            requestAnimationFrame(() => applyPosition(saved.left,saved.top));
+        }
+
+        let drag = null;
+        panel.addEventListener('pointerdown', event => {
+            if (event.button !== 0 || event.target.closest(
+                'button,input,textarea,select,option,a,label,[contenteditable],#flag-ml-settings'
+            )) return;
+            const bounds = panel.getBoundingClientRect();
+            drag = {
+                pointerId: event.pointerId,
+                offsetX: event.clientX - bounds.left,
+                offsetY: event.clientY - bounds.top,
+                originalX: event.clientX,
+                originalY: event.clientY
+            };
+            panel.setPointerCapture(event.pointerId);
+            panel.style.cursor = 'grabbing';
+            panel.style.userSelect = 'none';
+        });
+        panel.addEventListener('pointermove', event => {
+            if (!drag || event.pointerId !== drag.pointerId) return;
+            applyPosition(event.clientX - drag.offsetX,event.clientY - drag.offsetY);
+        });
+        const finish = event => {
+            if (!drag || event.pointerId !== drag.pointerId) return;
+            const rect = panel.getBoundingClientRect();
+            GM_setValue(KEYS.panelPosition,{left:Math.round(rect.left),top:Math.round(rect.top)});
+            drag = null;
+            panel.style.cursor = '';
+            panel.style.userSelect = '';
+            if (panel.hasPointerCapture(event.pointerId)) panel.releasePointerCapture(event.pointerId);
+        };
+        panel.addEventListener('pointerup',finish);
+        panel.addEventListener('pointercancel',finish);
+        window.addEventListener('resize',() => {
+            const rect = panel.getBoundingClientRect();
+            applyPosition(rect.left,rect.top);
+        });
+    }
+
+    // ========================================================
+    // IDENTIFICACAO: CARD, PEDIDO E PRODUTO
+    // ========================================================
+    function cardCode(title) {
+        const match = String(title || '').match(/^\s*(A(?:0[1-9]|1[0-2])\d{4}[A-Z]{1,4})\s*-\s*(.+?)\s*$/i);
+        return match ? { code: match[1].toUpperCase(), username: match[2].trim() } : null;
+    }
+
+    function field(description, name) {
+        const plain = String(description || '').replace(/\*{1,3}/g, '');
+        const expr = new RegExp('(?:^|\\n)\\s*' + name + '\\s*:\\s*([^\\r\\n]+)', 'i');
+        return (plain.match(expr) || [])[1]?.trim() || '';
+    }
+
+    function pedido(description) {
+        return field(description, 'Pedido').replace(/^#/, '').trim();
+    }
+
+    function orderFromUrl(value = location.pathname) {
+        return (String(value).match(/\/vendas\/novo\/mensagens\/(\d{12,20})/) || [])[1] || '';
+    }
+
+    // Quantidade de BANNERS comprados = numero de unidades do pedido.
+    // Nunca usar "1" como fallback: um campo ausente exige revisao.
+    function croquiQuantity(description) {
+        const text = String(description || '').replace(/\*{1,3}/g, '')
+            .replace(/\r\n?/g, '\n');
+        const lines = text.split('\n');
+        const at = lines.findIndex(line => /^\s*ITENS\s*:/i.test(line));
+        const itemLines = at >= 0 ? lines.slice(at + 1) : lines;
+        const explicit = lines.map(line => line.match(
+            /^\s*(?:TOTAL(?:\s+DE\s+(?:UNIDADES|ITENS|PRODUTOS))?|QUANTIDADE|QTD\.?|QTDE\.?)\s*:\s*(\d+)\s*(?:unidades?|itens?|produtos?)?\s*$/i
+        )).find(Boolean);
+        if (explicit) return String(Number(explicit[1]));
+
+        const quantities = itemLines.map(line => {
+            if (!/^\s*[-*•]\s+/.test(line)) return null;
+            const match = line.match(/\|\s*(?:[xX×]\s*)?(\d+)\s*(?:unidades?|unid\.?)?\s*$/i) ||
+                line.match(/\|\s*(?:QTD\.?|QTDE\.?|QUANTIDADE)\s*:\s*(\d+)\s*$/i) ||
+                line.match(/\b(?:QTD\.?|QTDE\.?|QUANTIDADE)\s*:\s*(\d+)\b/i) ||
+                line.match(/\s[xX×]\s*(\d+)\s*(?:unidades?)?\s*$/i);
+            return match ? Number(match[1]) : null;
+        }).filter(value => Number.isInteger(value) && value > 0);
+        return quantities.length
+            ? String(quantities.reduce((sum, value) => sum + value, 0))
+            : '';
+    }
+
+    function cardMeta(card) {
+        const id = cardCode(card.name);
+        if (!id) throw Error('Titulo sem codigo ML no formato A110001R - COMPRADOR');
+        const buyer = field(card.desc, 'Comprador');
+        const order = pedido(card.desc);
+        const shipping = field(card.desc, 'Identificador do envio').replace(/^#/, '');
+        const mismatch = !buyer || norm(id.username) !== norm(buyer);
+        const productText = String(card.desc || '');
+        const quantityText = croquiQuantity(productText);
+        // Ler apenas ITENS: o nome generico do anuncio pode conter "kit
+        // completo" mesmo quando a variacao comprada e "somente tecido".
+        const itemsText = productText.split(/(?:^|\n)\s*ITENS\s*:/i)[1] || productText;
+        const fabricOnly = /(?:somente|apenas|s[oó])\s*(?:o\s*)?(?:tecido|bandeira)|tecido\s*(?:avulso|sem\s*haste|sem\s*base)|(?:^|[-_ ])(?:TECIDO|TEC|BANDEIRA)(?:[-_ ]|$)/i.test(itemsText);
+        const baseOnly = /(?:somente|apenas|s[oó])\s*(?:a\s*)?base|base\s*avulsa/i.test(itemsText);
+        const type = baseOnly ? 'Base'
+            : fabricOnly ? 'Tecido'
+            : /haste\s*\+\s*tecido|haste.*tecido/i.test(itemsText) ? 'Haste + Tecido'
+            : /kit\s+completo|completo/i.test(itemsText) ? 'Completo'
+            : /tecido|bandeira/i.test(itemsText) ? 'Tecido' : '';
+        // A altura de 2 m do TECIDO isolado nao seleciona o croqui 2m.
+        // A selecao 2m exige kit completo e altura montada explicita.
+        const heightText = (itemsText.match(/(\d+[,.]?\d*)\s*m(?:etros?)?/i) || [])[1];
+        const height = heightText ? Number(heightText.replace(',', '.')) : NaN;
+        const assembled2m = type === 'Completo' &&
+            Number.isFinite(height) && height >= 1.95 && height <= 2.1;
+        const model = assembled2m ? '2 m' : '2,80 m';
+        return { ...id, buyer, order, shipping, quantity: quantityText, spec: type,
+            model, mismatch, due: card.due || '', date: field(card.desc, 'Data') };
+    }
+
+    function formatDate(value) {
+        if (!value) return '';
+        const date = new Date(value);
+        return Number.isNaN(date.getTime()) ? value : date.toLocaleDateString('pt-BR');
+    }
+
+    function todayISO() {
+        const today = new Date();
+        return [today.getFullYear(), String(today.getMonth() + 1).padStart(2, '0'),
+            String(today.getDate()).padStart(2, '0')].join('-');
+    }
+
+    function isoToBR(iso) {
+        const parts = iso.split('-');
+        return parts.length === 3 ? [parts[2], parts[1], parts[0]].join('/') : iso;
+    }
+
+    // ========================================================
+    // TRELLO: LOCALIZAR PEDIDO NO QUADRO CORRETO
+    // ========================================================
+    async function mercadoBoard() {
+        if (boardCache && Date.now() - boardCache.at < 600000) return boardCache.board;
+        const boards = await trello('GET', '/members/me/boards', { fields: 'name' });
+        const matched = boards.filter(b => norm(b.name) === BOARD_NAME.replace(/\s/g, ''));
+        if (matched.length !== 1) {
+            throw Error('Quadro CLIENTES MERCADO LIVRE nao encontrado de forma unica. Encontrados: ' + matched.length);
+        }
+        boardCache = { board: matched[0], at: Date.now() };
+        return matched[0];
+    }
+
+    async function resolveCardByOrder(orderId) {
+        if (!orderId) throw Error('ID do pedido nao encontrado no endereco do Mercado Livre');
+        const board = await mercadoBoard();
+        // Pesquisa direcionada antes de carregar listas inteiras.
+        const search = await trello('GET', '/search', {
+            query: orderId, idBoards: board.id,
+            modelTypes: 'cards', cards_limit: 100,
+            card_fields: 'name,desc,idBoard,idList,idLabels,due,url'
+        });
+        const matches = (search.cards || []).filter(c => pedido(c.desc) === orderId);
+        if (matches.length !== 1) {
+            throw Error('Pesquisa no Trello encontrou ' + matches.length +
+                ' card(s) com o pedido ' + orderId + '. Confira o pedido manualmente.');
+        }
+        return matches[0];
+    }
+
+    async function resolveCardByTrelloUrl() {
+        const shortId = (location.pathname.match(/^\/c\/([^/]+)/) || [])[1];
+        if (!shortId) throw Error('Abra um card do Trello para usar os controles');
+        const card = await trello('GET', '/cards/' + encodeURIComponent(shortId), {
+            fields: 'name,desc,idBoard,idList,idLabels,due,url'
+        });
+        const board = await mercadoBoard();
+        if (card.idBoard !== board.id) {
+            throw Error('Este card nao pertence ao quadro do Mercado Livre');
+        }
+        return card;
+    }
+
+    async function getCard() {
+        if (location.hostname === 'trello.com') {
+            return resolveCardByTrelloUrl();
+        }
+        const order = orderFromUrl();
+        if (activeCard && pedido(activeCard.desc) === order) return activeCard;
+        activeCard = await resolveCardByOrder(order);
+        return activeCard;
+    }
+
+    async function withCard(callback) {
+        try {
+            notify('Consultando pedido no Trello...');
+            const card = await getCard();
+            notify(card.name);
+            await callback(card);
+        } catch (error) {
+            notify(error.message);
+            alert('Mercado Livre: ' + error.message);
+        }
+    }
+
+    function checkIdentity(card) {
+        const data = cardMeta(card);
+        if (!data.mismatch) return true;
+        return confirm('⚠️ ALERTA VERMELHO — COMPRADOR DIVERGENTE!\n\n' +
+            'Nome no titulo: ' + data.username + '\n' +
+            'Comprador da descricao: ' + (data.buyer || 'NAO INFORMADO') +
+            '\n\nConfira o pedido. Deseja continuar após verificar manualmente?');
+    }
+
+    function openChat(card) {
+        const direct = (String(card.desc || '').match(/https:\/\/(?:www\.)?mercadolivre\.com\.br\/vendas\/novo\/mensagens\/\d+[^ \r\n]*/i) || [])[0];
+        const url = direct || (pedido(card.desc) ? ML_CHAT + pedido(card.desc) : '');
+        if (!url) throw Error('Pedido ou Chat ML ausente da descricao do card');
+        window.open(url, '_blank', 'noopener');
+    }
+
+    // ========================================================
+    // OPERACOES LOCAIS: PASTA, CROQUI PDF, SALVAR E IMPRIMIR
+    // ========================================================
+    async function openFolder(card) {
+        const meta = cardMeta(card);
+        const result = await server('POST', '/open-folder', {
+            platform: 'ml', code: meta.code, username: meta.username
+        });
+        notify('Pasta encontrada: ' + result.opened + ' ocorrencia(s).');
+    }
+
+    async function awaitPdf(jobId, setProgress) {
+        let errors = 0;
+        while (true) {
+            await new Promise(resolve => setTimeout(resolve, 1000));
+            try {
+                const value = await server('GET', '/croqui/status?job_id=' + encodeURIComponent(jobId));
+                errors = 0;
+                if (value.state === 'done') return value;
+                if (value.state === 'error') throw Error(value.detail || value.error || 'Erro ao gerar croqui');
+                setProgress('Gerando PDF: ' + (value.stage || 'Processando'));
+            } catch (error) {
+                if (/Erro ao gerar|falha_geracao_pdf|Chrome\/Edge/i.test(error.message)) throw error;
+                if (++errors >= 4) throw error;
+                setProgress('Aguardando servidor (' + errors + ')...');
+            }
+        }
+    }
+
+    async function showPreview(card) {
+        const data = cardMeta(card);
+        const old = document.getElementById('flag-ml-croqui-modal');
+        old?.remove();
+
+        const overlay = el('div', 'position:fixed;inset:0;background:#000b;z-index:2147483647;' +
+            'display:flex;align-items:center;justify-content:center;padding:15px');
+        overlay.id = 'flag-ml-croqui-modal';
+        const panel = el('div', 'background:#1f2328;color:white;width:440px;max-width:95vw;' +
+            'max-height:90vh;overflow:auto;border:1px solid #555;border-radius:12px;' +
+            'padding:18px;font:13px Arial');
+        panel.append(el('h3', 'margin:0 0 7px', 'Croqui Mercado Livre — conferir'));
+        panel.append(el('div', 'font-size:11px;color:#f6df6c;margin-bottom:9px',
+            'Layout baseado no gerador oficial v7.5. Confira modelo, imagens e dados.'));
+        panel.append(el('div', 'font-weight:bold;margin-bottom:9px', card.name));
+
+        if (data.mismatch) {
+            panel.append(el('div', 'padding:10px;background:#8c1d18;color:white;' +
+                'border:2px solid #ff6a64;border-radius:6px;margin-bottom:10px',
+                '⚠️ COMPRADOR DIVERGENTE: titulo ' + data.username + ' / descricao ' +
+                (data.buyer || 'NAO INFORMADO')));
+        }
+
+        if (!data.quantity) {
+            alert('Quantidade não identificada na descrição do Trello. Confira e preencha o valor antes de gerar o croqui.');
+        }
+        const fields = {
+            order_id: data.order, shipment_id: data.shipping,
+            due: formatDate(data.due), quantity: data.quantity,
+            spec: data.spec, designer: GM_getValue(KEYS.designer, ''),
+            released: todayISO(), order_date: data.date
+        };
+        const names = {
+            order_id: 'ID da compra', shipment_id: 'Identificador do envio',
+            due: 'Entrega (DD/MM/AAAA)', quantity: 'Quantidade',
+            spec: 'Especificação', designer: 'Design responsável',
+            released: 'Liberado em', order_date: 'Data do pedido'
+        };
+        const inputs = {};
+        let previewId = '';
+        const actionButtons = [];
+
+        function invalidate() {
+            previewId = '';
+            actionButtons.forEach(item => item.disabled = true);
+        }
+
+        Object.entries(names).forEach(([key, label]) => {
+            const title = el('label', 'display:block;color:#ddd;margin:9px 0 3px', label);
+            const input = el('input', 'width:100%;box-sizing:border-box;border:1px solid #777;' +
+                'border-radius:5px;padding:8px;background:#2d333b;color:white');
+            input.type = key === 'released' ? 'date' : 'text';
+            input.value = fields[key] || '';
+            input.addEventListener('input', invalidate);
+            if (key === 'designer') input.addEventListener('input',
+                () => GM_setValue(KEYS.designer, input.value.trim()));
+            panel.append(title, input);
+            inputs[key] = input;
+        });
+
+        // Variantes oficiais de croqui ML: 2,80 m amarelo e 2 m verde.
+        const modelLabel = el('label', 'display:block;margin:10px 0 4px', 'Modelo do croqui');
+        const modelSelect = el('select', 'width:100%;box-sizing:border-box;' +
+            'padding:8px;border-radius:5px;background:#2d333b;color:#fff');
+        for (const [value, title] of [
+            ['2.80', '2,80 m — Mercado Livre amarelo'],
+            ['2m', '2 m — Mercado Livre verde + tarja']
+        ]) {
+            const option = el('option', '', title);
+            option.value = value;
+            modelSelect.append(option);
+        }
+        modelSelect.value = data.model === '2 m' ? '2m' : '2.80';
+        modelSelect.addEventListener('change', invalidate);
+        panel.append(modelLabel, modelSelect);
+
+        const sedexLabel = el('label', 'display:flex;align-items:center;gap:8px;margin-top:12px');
+        const sedexCheckbox = el('input');
+        sedexCheckbox.type = 'checkbox';
+        sedexCheckbox.addEventListener('change', invalidate);
+        sedexLabel.append(sedexCheckbox, document.createTextNode('Croqui SEDEX (modelo oficial)'));
+        panel.append(sedexLabel);
+
+        const reason = el('input', 'width:100%;box-sizing:border-box;padding:8px;' +
+            'border:1px solid #777;border-radius:5px;background:#2d333b;color:#fff');
+        reason.placeholder = 'Motivo SEDEX (opcional)';
+        reason.addEventListener('input', invalidate);
+        panel.append(reason);
+
+        const approved = el('label', 'display:flex;align-items:center;gap:8px;margin-top:12px');
+        const checkbox = el('input');
+        checkbox.type = 'checkbox';
+        approved.append(checkbox, document.createTextNode('Conferi manualmente o pedido e a aprovação.'));
+        panel.append(approved);
+        const status = el('div', 'font-size:11px;color:#ffd27a;margin:12px 0',
+            'Confirme os dados antes de gerar o PDF.');
+        panel.append(status);
+        const actions = el('div', 'display:flex;gap:6px;flex-wrap:wrap');
+
+        const previewBtn = button('Gerar prévia', async () => {
+            if (!checkbox.checked) {
+                status.textContent = 'Marque a conferência manual primeiro.';
+                return;
+            }
+            const values = Object.fromEntries(
+                Object.entries(inputs).map(([key, input]) => [key, input.value.trim()])
+            );
+            values.released = isoToBR(values.released);
+            values.model = modelSelect.value;
+            values.sedex = String(sedexCheckbox.checked);
+            values.sedex_reason = reason.value.trim();
+            if (['order_id', 'due', 'quantity', 'spec', 'designer', 'released']
+                .some(key => !values[key])) {
+                status.textContent = 'Preencha todos os campos obrigatórios.';
+                return;
+            }
+            const tab = window.open('about:blank', '_blank');
+            if (tab) {
+                tab.document.title = 'Gerando croqui ML';
+                tab.document.body.textContent = 'Gerando PDF Mercado Livre...';
+            }
+            previewBtn.disabled = true;
+            status.textContent = 'Localizando artes no OneDrive...';
+            try {
+                const job = await server('POST', '/croqui/preview', {
+                    platform: 'ml', code: data.code, username: data.username, fields: values
+                });
+                const result = await awaitPdf(job.job_id, text => status.textContent = text);
+                const buffer = await server('GET', '/croqui/pdf?preview_id=' +
+                    encodeURIComponent(result.preview_id), null, { responseType: 'arraybuffer', timeout: 60000 });
+                if (!tab || tab.closed) throw Error('Navegador bloqueou ou fechou a guia da prévia');
+                const url = URL.createObjectURL(new Blob([buffer], { type: 'application/pdf' }));
+                tab.location.replace(url);
+                previewId = result.preview_id;
+                actionButtons.forEach(item => item.disabled = false);
+                status.textContent = 'Prévia pronta. Revise os dados e o layout antes de salvar/imprimir.';
+            } catch (error) {
+                status.textContent = 'ERRO: ' + error.message;
+                if (tab && !tab.closed) tab.document.body.textContent = status.textContent;
+            } finally {
+                previewBtn.disabled = false;
+            }
+        });
+        actions.append(previewBtn);
+
+        for (const [title, kind] of [
+            ['Salvar PDF', 'save'], ['Imprimir', 'print'], ['Salvar + imprimir', 'both']
+        ]) {
+            const actionBtn = button(title, async () => {
+                if (!previewId || !checkbox.checked) return;
+                if (!confirm('Confirmar ' + title + ' para ' + card.name + '?')) return;
+                actionBtn.disabled = true;
+                try {
+                    const result = await server('POST', '/croqui/action', {
+                        preview_id: previewId, action: kind
+                    });
+                    status.textContent = (result.saved ? 'PDF salvo na pasta do JPG. ' : '') +
+                        (result.print_requested ? 'Solicitação enviada ao Windows para impressão.' : '');
+                } catch (error) {
+                    status.textContent = 'ERRO: ' + error.message;
+                } finally {
+                    actionBtn.disabled = false;
+                }
+            });
+            actionBtn.disabled = true;
+            actionButtons.push(actionBtn);
+            actions.append(actionBtn);
+        }
+        actions.append(button('Fechar', () => overlay.remove(),
+            'background:#555;color:white;border:0;border-radius:6px;padding:8px;cursor:pointer'));
+        panel.append(actions);
+        overlay.append(panel);
+        document.body.append(overlay);
+    }
+
+    // ========================================================
+    // CONFIRMACAO PERSISTENTE: ETIQUETA + LISTA CONFERINDO
+    // ========================================================
+    async function confirmCroqui(card) {
+        if (running.has(card.id)) return;
+        running.add(card.id);
+        try {
+            const live = await trello('GET', '/cards/' + card.id, {
+                fields: 'name,desc,idBoard,idList,idLabels'
+            });
+            const board = await mercadoBoard();
+            if (live.idBoard !== board.id) throw Error('Card fora do quadro Mercado Livre');
+            const lists = await trello('GET', '/boards/' + board.id + '/lists', {
+                fields: 'name,pos', filter: 'open'
+            });
+            const finished = lists.filter(l => norm(l.name).startsWith('finalizado'));
+            const reviewing = lists.filter(l => norm(l.name).startsWith('conferindo'));
+            if (reviewing.length !== 1) throw Error('Lista CONFERINDO do ML não identificada de modo único');
+            const destination = reviewing[0];
+            if (!finished.some(l => l.id === live.idList) && live.idList !== destination.id) {
+                throw Error('Confirmação disponível apenas em FINALIZADO ou CONFERINDO no ML');
+            }
+
+            const labels = await trello('GET', '/boards/' + board.id + '/labels', {
+                fields: 'name,color', limit: 1000
+            });
+            const existing = labels.find(l => norm(l.name) === 'croquifeito');
+            const labeled = existing && (live.idLabels || []).includes(existing.id);
+            const moved = live.idList === destination.id;
+
+            if (labeled && moved) {
+                notify('✓ Croqui já confirmado e em CONFERINDO.');
+                return;
+            }
+            if (!checkIdentity(live)) return;
+            if (!confirm('Confirma que o croqui foi FEITO, CONFERIDO E IMPRESSO?\n' +
+                'Será aplicada a etiqueta CROQUI FEITO e movido para CONFERINDO.')) return;
+
+            let labelId = existing?.id;
+            if (!labelId) {
+                const created = await trello('POST', '/labels', {
+                    name: 'CROQUI FEITO', color: 'green', idBoard: board.id
+                });
+                labelId = created.id;
+            }
+            if (!labeled) {
+                await trello('POST', '/cards/' + card.id + '/idLabels', { value: labelId });
+            }
+            if (!moved) {
+                await trello('PUT', '/cards/' + card.id, { idList: destination.id });
+            }
+
+            const verified = await trello('GET', '/cards/' + card.id, {
+                fields: 'idList,idLabels'
+            });
+            if (verified.idList !== destination.id ||
+                !(verified.idLabels || []).includes(labelId)) {
+                throw Error('Trello ainda não confirmou o movimento e etiqueta');
+            }
+            notify('✓ CROQUI FEITO: etiqueta aplicada e card movido para CONFERINDO.');
+            if (location.hostname === 'trello.com') location.reload();
+        } finally {
+            running.delete(card.id);
+        }
+    }
+
+
+    async function refreshConfirmedState(card, control) {
+        const live = await trello('GET', '/cards/' + card.id, {
+            fields: 'idBoard,idList,idLabels'
+        });
+        const lists = await trello('GET', '/boards/' + live.idBoard + '/lists', {
+            fields: 'name', filter: 'open'
+        });
+        const labels = await trello('GET', '/boards/' + live.idBoard + '/labels', {
+            fields: 'name', limit: 1000
+        });
+        const destination = lists.find(item => norm(item.name).startsWith('conferindo'));
+        const label = labels.find(item => norm(item.name) === 'croquifeito');
+        const labeled = Boolean(label && (live.idLabels || []).includes(label.id));
+        const confirmed = labeled && destination && live.idList === destination.id;
+
+        control.style.background = confirmed ? '#168547' : (labeled ? '#aa7013' : '#ffe600');
+        control.style.color = confirmed || labeled ? 'white' : '#262626';
+        control.textContent = confirmed ? '✓ CROQUI FEITO'
+            : (labeled ? '↻ Finalizar envio' : '✓ Croqui feito');
+        control.title = confirmed ? 'Etiqueta e lista CONFERINDO confirmadas no Trello'
+            : (labeled ? 'Etiqueta aplicada, falta movimentação' : 'Confirmar após imprimir');
+    }
+
+    // ========================================================
+    // CONTROLES DO MERCADO LIVRE
+    // ========================================================
+    function toolbar() {
+        let box = document.getElementById('flag-ml-tools');
+        if (box) return box;
+
+        box = el('div',
+            'position:fixed;right:15px;top:135px;z-index:2147483645;' +
+            'background:#202329;color:white;box-shadow:0 3px 14px #0006;' +
+            'border:1px solid #6a6a6a;border-radius:10px;padding:10px;' +
+            'width:385px;max-width:calc(100vw - 12px);font:12px Arial;touch-action:none');
+        box.id = 'flag-ml-tools';
+        box.title = 'Arraste pelo fundo ou pelo título para mover';
+
+        const header = el('div',
+            'display:flex;align-items:center;justify-content:space-between;' +
+            'gap:10px;margin-bottom:8px;cursor:grab;min-height:22px');
+        header.append(el('strong','color:#ffe600;font-size:12px',
+            'FLAG BRASIL — MERCADO LIVRE'));
+
+        const headerButtons = el('div','display:flex;gap:5px');
+        const config = button('⚙',() => {}, // O handler é atribuído abaixo.
+            'background:#363a42;color:white;border:1px solid #606774;' +
+            'border-radius:6px;padding:4px 7px;cursor:pointer');
+        config.addEventListener('click',configureCredentials);
+        config.title = 'Configurar e testar os três tokens';
+        const minimize = button('−',() => {},
+            'background:#363a42;color:white;border:1px solid #606774;' +
+            'border-radius:6px;padding:4px 9px;cursor:pointer');
+        minimize.title = 'Minimizar ou restaurar painel';
+        headerButtons.append(config,minimize);
+        header.append(headerButtons);
+        box.append(header);
+
+        const content = el('div');
+        const status = el('div',
+            'font-size:11px;color:#ddd;margin-bottom:8px;max-width:100%;' +
+            'line-height:1.35;overflow-wrap:anywhere',
+            'Pedido: ' + (orderFromUrl() || 'abra uma venda'));
+        status.id = 'flag-ml-status';
+        content.append(status);
+
+        const controls = el('div','display:flex;gap:6px;flex-wrap:wrap');
+        const markButton = button('✓ Croqui feito',() => withCard(async card => {
+            await confirmCroqui(card);
+            await refreshConfirmedState(card,markButton);
+        }));
+        const actions = [
+            ['Vincular pedido',() => withCard(async card => {
+                const identity = cardMeta(card);
+                if (identity.mismatch) {
+                    notify('⚠️ ALERTA: comprador do título difere da descrição!');
+                } else {
+                    await refreshConfirmedState(card,markButton);
+                }
+            })],
+            ['📁 Pasta',() => withCard(openFolder)],
+            ['🧾 Croqui',() => withCard(showPreview)]
+        ];
+        for (const [label, action] of actions) controls.append(button(label,action));
+        controls.append(markButton);
+        controls.append(button('Trello',() => {
+            const tab = window.open('about:blank','_blank');
+            withCard(card => { if (tab && !tab.closed) tab.location.replace(card.url); });
+        }));
+        content.append(controls);
+        box.append(content);
+
+        function updateMinimized(value) {
+            content.hidden = value;
+            content.style.display = value ? 'none' : '';
+            minimize.textContent = value ? '+' : '−';
+            minimize.title = value ? 'Expandir painel' : 'Minimizar painel';
+            box.style.width = value ? '270px' : '385px';
+            GM_setValue(KEYS.panelMinimized,value);
+            const rect = box.getBoundingClientRect();
+            const left = Math.max(4,Math.min(window.innerWidth-box.offsetWidth-4,rect.left));
+            const top = Math.max(4,Math.min(window.innerHeight-box.offsetHeight-4,rect.top));
+            box.style.left = Math.max(4,left)+'px';
+            box.style.top = Math.max(4,top)+'px';
+            box.style.right = 'auto';
+        }
+        minimize.addEventListener('click',() =>
+            updateMinimized(!content.hidden)
+        );
+        document.body.append(box);
+        enablePanelDrag(box);
+        updateMinimized(Boolean(GM_getValue(KEYS.panelMinimized,false)));
+
+        return box;
+    }
+
+    async function trelloToolbar() {
+        const key = location.pathname;
+        if (!/^\/c\/[^/]+/.test(key)) {
+            document.getElementById('flag-ml-trello-toolbar')?.remove();
+            lastTrelloPath = '';
+            return;
+        }
+        if (lastTrelloPath === key) return;
+        lastTrelloPath = key;
+        document.getElementById('flag-ml-trello-toolbar')?.remove();
+
+        let card;
+        try {
+            card = await resolveCardByTrelloUrl();
+        } catch (_) {
+            // Fora do quadro Mercado Livre: não adicionar botões.
+            return;
+        }
+        if (lastTrelloPath !== key) return;
+
+        const panel = el('div', 'background:#2c3037;border:1px solid #888;' +
+            'border-radius:8px;padding:8px;margin:10px;font:12px Arial;color:#fff');
+        panel.id = 'flag-ml-trello-toolbar';
+        panel.append(el('div', 'font-weight:bold;margin-bottom:6px;color:#ffe600',
+            'FLAG BRASIL — CROQUI MERCADO LIVRE'));
+        const status = el('div', 'font-size:11px;margin-bottom:7px',
+            cardMeta(card).mismatch ? '⚠️ ALERTA VERMELHO: COMPRADOR DIVERGENTE!' : card.name);
+        status.id = 'flag-ml-status';
+        if (cardMeta(card).mismatch) {
+            status.style.cssText += ';background:#922020;padding:8px;border-radius:5px;color:white';
+        }
+        panel.append(status);
+        const line = el('div', 'display:flex;gap:6px;flex-wrap:wrap');
+        const doneButton = button('✓ Croqui feito', async () => {
+            try {
+                await confirmCroqui(card);
+                await refreshConfirmedState(card, doneButton);
+            } catch (error) {
+                alert(error.message);
+            }
+        });
+        line.append(
+            button('Abrir chat ML', () => openChat(card)),
+            button('📁 Pasta', () => withCard(openFolder)),
+            button('🧾 Croqui', () => withCard(showPreview)),
+            doneButton
+        );
+        refreshConfirmedState(card, doneButton).catch(() => {});
+        panel.append(line);
+        const dialog = document.querySelector('[role="dialog"]') ||
+            document.querySelector('.window-wrapper');
+        if (dialog) dialog.prepend(panel);
+    }
+
+    // Evita solicitar credenciais enquanto o operador trabalha no quadro Shopee.
+    function shouldActivateOnTrello() {
+        const alreadyConfigured = Boolean(
+            GM_getValue(KEYS.trelloKey, '') && GM_getValue(KEYS.trelloToken, '')
+        );
+        return alreadyConfigured ||
+            norm(document.title).includes('clientesmercadolivre');
+    }
+
+    // Não automatizar a leitura ou o envio de mensagens do comprador.
+    if (location.hostname === 'vendedores.mercadolivre.com.br') {
+        toolbar();
+    } else if (location.hostname === 'trello.com') {
+        setInterval(() => {
+            if (!shouldActivateOnTrello()) return;
+            trelloToolbar();
+        }, 1400);
+        if (shouldActivateOnTrello()) {
+            trelloToolbar();
+        }
+    }
+})();
