@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Vendas → Trello (ML + Shopee)
 // @namespace    vendas-trello
-// @version      3.8.4
+// @version      3.8.5
 // @match        https://*.mercadolivre.com.br/vendas/omni/*
 // @match        https://*.mercadolibre.com.br/vendas/omni/*
 // @match        https://seller.shopee.com.br/portal/sale/*
@@ -649,7 +649,7 @@
   const PREFIXO_LOG = 'VT_LOG_V1_';
   const listasLog = new Map();
   const listaTecnica = l => l.name === LISTA_HIST || l.name === LISTA_LOG;
-  const ehCardLog = (c,boardId) => String(c.name||'').startsWith(PREFIXO_LOG) ||
+  const ehCardLog = (c,boardId) => String(c.name||'').startsWith(PREFIXO_LOG) || String(c.name||'').startsWith('(log)') ||
     (!!listasLog.get(boardId) && c.idList === listasLog.get(boardId));
   const MANIFESTO_HIST = 'VT_INDEX_MANIFEST_V2';
   const SNAP_HIST = 'VT_SNAPSHOT_V2_';
@@ -1259,7 +1259,7 @@
     if(!pedido||!data)throw Error('Data/hora real da compra ou ID indisponível ('+(pedido||'?')+'). Nenhum card foi criado.');
     const itens=p.itens||[];
     if(!itens.length)throw Error('Produtos não encontrados no pedido '+pedido);
-    return ['**Data da compra:** '+data,'**ID da compra (log):** '+pedido,'','**Produtos:**',
+    return ['**Cliente:** '+String(p.nome||p.comprador||'Não identificado').replace(/[\r\n]+/g,' ').trim(),'**Data da compra:** '+data,'**ID da compra (log):** '+pedido,'','**Produtos:**',
       ...itens.map(i=>'- '+i.titulo+' | SKU: '+(i.sku||'NÃO INFORMADO')+(i.variacao?' | Variação: '+i.variacao:'')+' | '+i.qtd),
       '', '**TOTAL:** '+p.totalQtd, ...(/CONFERIR ITENS SHOPEE/.test(desc||'')?['⚠️ Itens oriundos da página; API não validou.']:[])].join('\n');
   }
@@ -1280,17 +1280,22 @@
   async function publicarLog(dados,intent,recuperacao=false){
     if(dados.boardId!==cfg.BOARD_ID||!dados.idLog)throw Error('Lista de log não validada.');
     if(!intent.cardId)throw Error('Card de produção não confirmado: '+intent.pedido);
-    const name=PREFIXO_LOG+intent.cardId;
+    const identificador=PREFIXO_LOG+intent.cardId;
+    const cliente=String(intent.desc||'').match(/^\*\*Cliente:\*\* (.+)$/m)?.[1]?.trim()||'Cliente';
+    const dataLancamento=formatarCompra(parseInt(intent.cardId.slice(0,8),16)*1000);
+    const name='(log)'+Array.from(cliente).slice(0,5).join('')+'** | '+dataLancamento.split(' - ')[0];
+    const desc=intent.desc+'\n**Data do lançamento:** '+dataLancamento+'\n**Referência técnica:** '+identificador;
+    const mesmoLog=c=>c.name===identificador||String(c.desc||'').split(/\r?\n/).includes('**Referência técnica:** '+identificador);
     if(recuperacao){
-      const logs=await lerListaTecnica(dados.idLog,false);
-      if(logs.some(c=>c.name===name)){retirarIntencaoLog(dados.boardId,intent);return;}
+      const logs=await lerListaTecnica(dados.idLog,true);
+      if(logs.some(mesmoLog)){retirarIntencaoLog(dados.boardId,intent);return;}
       // Um log arquivado também conta; não fazer um POST cego se não podemos
       // confirmar todos os arquivados recentes (as listas de log não se movem).
-      const antigos=await apiHistorico('lists/'+encodeURIComponent(dados.idLog)+'/cards',{filter:'closed',fields:'id,name',limit:'1000'});
+      const antigos=await apiHistorico('lists/'+encodeURIComponent(dados.idLog)+'/cards',{filter:'closed',fields:'id,name,desc',limit:'1000'});
       if(!Array.isArray(antigos)||antigos.length>=1000)throw Error('Não foi possível verificar logs arquivados.');
-      if(antigos.some(c=>c.name===name)){retirarIntencaoLog(dados.boardId,intent);return;}
+      if(antigos.some(mesmoLog)){retirarIntencaoLog(dados.boardId,intent);return;}
     }
-    const res=await apiHistorico('cards',{},'POST',{idList:dados.idLog,name,desc:intent.desc});
+    const res=await apiHistorico('cards',{},'POST',{idList:dados.idLog,name,desc});
     if(!res?.id)throw Error('Trello não confirmou o log de '+intent.pedido);
     retirarIntencaoLog(dados.boardId,intent);
   }
