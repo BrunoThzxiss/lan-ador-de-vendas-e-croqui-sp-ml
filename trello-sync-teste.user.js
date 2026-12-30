@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Vendas → Trello (ML + Shopee)
 // @namespace    vendas-trello
-// @version      3.8.5
+// @version      3.8.6
 // @match        https://*.mercadolivre.com.br/vendas/omni/*
 // @match        https://*.mercadolibre.com.br/vendas/omni/*
 // @match        https://seller.shopee.com.br/portal/sale/*
@@ -10,6 +10,7 @@
 // @updateURL    https://raw.githubusercontent.com/flagbrasilecomerce-afk/lan-ador-de-vendas-e-croqui-sp-ml/main/trello-sync-teste.user.js
 // @downloadURL  https://raw.githubusercontent.com/flagbrasilecomerce-afk/lan-ador-de-vendas-e-croqui-sp-ml/main/trello-sync-teste.user.js
 // ==/UserScript==
+// v3.8.6: ML sem etiquetas Mais compras/Sem logo (inclusive retroativas); IDs manuais validados no quadro.
 // v2.4: detecção de kits ("N UNIDADES" no título / "-NUNI" no SKU / "KIT COM N")
 //       — TOTAL do card conta unidades reais (espelha trello-sync v1.5 da empresa).
 // v3.2: ML mudou o layout da página de vendas (out/2026).
@@ -59,8 +60,6 @@
       API_KEY:              GM_getValue('API_KEY', ''),
       API_TOKEN:            GM_getValue('API_TOKEN', ''),
       LABEL_RECLAM:         GM_getValue('LABEL_RECLAM', ''),
-      LABEL_MAIS:           GM_getValue('LABEL_MAIS', ''),
-      LABEL_SEM_LOGO:       GM_getValue('LABEL_SEM_LOGO', ''),
       BOARD_ID_ML:          GM_getValue('BOARD_ID_ML', ''),
       BOARD_ID_SHOPEE:      GM_getValue('BOARD_ID_SHOPEE', ''),
       LABEL_RECLAM_SHOPEE:  GM_getValue('LABEL_RECLAM_SHOPEE', ''),
@@ -129,8 +128,6 @@
 
     const camposLabelsML = [
       { key: 'LABEL_RECLAM',    label: 'Etiq. Reclamação (ML)',         placeholder: 'detectada pelo nome', hint: 'Deixe vazio: acha sozinho pelo nome no quadro' },
-      { key: 'LABEL_MAIS',      label: 'Etiq. Mais Compras (ML)',       placeholder: 'detectada pelo nome', hint: 'Deixe vazio: acha sozinho pelo nome no quadro' },
-      { key: 'LABEL_SEM_LOGO',  label: 'Etiq. Sem Logo (ML)',           placeholder: 'detectada pelo nome', hint: 'Deixe vazio: acha sozinho a etiqueta "sem logo"' },
     ];
 
     const camposLabelsShopee = [
@@ -336,7 +333,7 @@
       }
       // Salvar campos de texto
       ['API_KEY','API_TOKEN','BOARD_ID_ML','BOARD_ID_SHOPEE',
-       'LABEL_RECLAM','LABEL_MAIS','LABEL_SEM_LOGO',
+       'LABEL_RECLAM',
        'LABEL_RECLAM_SHOPEE','LABEL_MAIS_SHOPEE','LABEL_SEM_LOGO_SHOPEE'
       ].forEach(key => GM_setValue(key, inputs[key].value.trim()));
       _etqCache = null; // config mudou: refaz a resolução das etiquetas
@@ -517,6 +514,8 @@
     return Number.isFinite(n)&&n>=0?n:0;
   }
   function marcarMaisCompras(candidatos,cardsPorCliente) {
+    // ML: cada pedido possui chat próprio; nunca marcar compras relacionadas.
+    if(PLATAFORMA==='ml')return candidatos.map(p=>({...p,_cliente:nomeCliente(p.comprador||p.nome),_anteriores:[],maisCompras:false}));
     return candidatos.map(p=>{
       const n=nomeCliente(p.comprador||p.nome);
       const ts=Number.isFinite(p.compraEm)?p.compraEm:dataCompraTexto(p.data);
@@ -543,18 +542,25 @@
     return (s || '').normalize('NFD').replace(/\p{Diacritic}/gu, '').trim().toLowerCase();
   }
 
-  // Puro: decide qual ID usar pra cada etiqueta.
-  // ID colado no ⚙️ vence (override); senão procura pelo NOME no quadro.
+  // IDs manuais só ganham prioridade se pertencerem ao quadro e ao nome esperado.
+  // Sem confirmação, nenhuma etiqueta incorreta pode ser aplicada.
   function escolherEtiquetas(manual, doQuadro) {
-    const acharPorNome = alvo => {
-      const a = normTxt(alvo);
-      const achada = (doQuadro || []).find(l => normTxt(l.name).includes(a));
-      return achada ? achada.id : '';
+    const lista = Array.isArray(doQuadro) ? doQuadro : [];
+    const resolver = campo => {
+      const a = normTxt(ETQ_NOMES[campo]);
+      const candidatas = lista.filter(l => l && l.id && normTxt(l.name).includes(a));
+      const desejada = String(manual[campo] || '').trim();
+      if (desejada) {
+        const validada = candidatas.find(l => l.id === desejada);
+        if (validada) return validada.id;
+        console.warn('[VT] ID manual de etiqueta não corresponde ao quadro/nome esperado:', campo);
+      }
+      return candidatas[0]?.id || '';
     };
     return {
-      mais:    manual.mais    || acharPorNome(ETQ_NOMES.mais),
-      semLogo: manual.semLogo || acharPorNome(ETQ_NOMES.semLogo),
-      reclam:  manual.reclam  || acharPorNome(ETQ_NOMES.reclam),
+      mais:    PLATAFORMA==='ml' ? '' : resolver('mais'),
+      semLogo: PLATAFORMA==='ml' ? '' : resolver('semLogo'),
+      reclam:  resolver('reclam'),
     };
   }
 
@@ -581,7 +587,7 @@
     if (_etqCache) return _etqCache;
     const c = getCreds();
     const manual = PLATAFORMA === 'ml'
-      ? { mais: c.LABEL_MAIS,        semLogo: c.LABEL_SEM_LOGO,        reclam: c.LABEL_RECLAM }
+      ? { reclam: c.LABEL_RECLAM }
       : { mais: c.LABEL_MAIS_SHOPEE, semLogo: c.LABEL_SEM_LOGO_SHOPEE, reclam: c.LABEL_RECLAM_SHOPEE };
 
     let doQuadro = [];
@@ -590,7 +596,7 @@
         `https://api.trello.com/1/boards/${cfg.BOARD_ID}/labels?fields=name&key=${c.API_KEY}&token=${c.API_TOKEN}`
       );
       if (res.ok) doQuadro = await res.json();
-    } catch { /* sem rede: cai nos IDs manuais, se houver */ }
+    } catch { /* sem confirmação do quadro, não aplicar IDs manuais */ }
 
     _etqCache = escolherEtiquetas(manual, doQuadro);
     return _etqCache;
@@ -1343,8 +1349,8 @@
     if (p.isReclamacao && etq.reclam) labels.push(etq.reclam);
     // Mais compras costuma ser revenda/franquia — vai junto com "sem logo",
     // mesmo par que o botão 🔎 Rastrear do painel de chat aplica.
-    if (p.maisCompras && etq.mais)    labels.push(etq.mais);
-    if (p.maisCompras && etq.semLogo) labels.push(etq.semLogo);
+    if (PLATAFORMA==='shopee' && p.maisCompras && etq.mais)    labels.push(etq.mais);
+    if (PLATAFORMA==='shopee' && p.maisCompras && etq.semLogo) labels.push(etq.semLogo);
 
     const body = { name: p.nome, desc, idList: listId };
     if (p.dueDate)     body.due      = p.dueDate;
@@ -1381,6 +1387,7 @@
   // Antes só o pedido novo era marcado, então o quadro ficava com um card do
   // par etiquetado e o outro não. Devolve quantos cards foram atualizados.
   async function etiquetarAnteriores(novos) {
+    if(PLATAFORMA!=='shopee')return 0;
     const { API_KEY, API_TOKEN } = getCreds();
     const etq = await resolverEtiquetas();
     const alvos = alvosRetroativos(novos, etq.mais, etq.semLogo);
